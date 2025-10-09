@@ -4,11 +4,13 @@ from __future__ import annotations
 import io
 import tempfile
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+import traceback
 
 import streamlit as st
 from PIL import Image
+import numpy as np
 
 from bio_vision_hierarchy_rgb_multiv1_temporal import (
     generate,
@@ -24,17 +26,75 @@ st.write(
 )
 
 
-def run_with_logs(fn, args: Namespace) -> str:
-    """Führt eine Funktion aus und sammelt stdout."""
-    buffer = io.StringIO()
-    with redirect_stdout(buffer):
-        fn(args)
-    return buffer.getvalue()
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp"}
+
+
+def run_with_logs(fn, args: Namespace) -> tuple[str, str, bool]:
+    """Führt eine Funktion aus und sammelt stdout/stderr + Fehlerstatus."""
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    success = True
+
+    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        try:
+            fn(args)
+        except Exception:  # noqa: BLE001 - wir wollen Tracebacks loggen
+            success = False
+            traceback.print_exc()
+
+    stdout = stdout_buf.getvalue()
+    stderr = stderr_buf.getvalue()
+    return stdout, stderr, success
+
+
+def ensure_log_state(key: str) -> None:
+    if key not in st.session_state:
+        st.session_state[key] = {"stdout": "", "stderr": "", "success": None}
+
+
+def update_log_state(key: str, stdout: str, stderr: str, success: bool) -> None:
+    ensure_log_state(key)
+    st.session_state[key].update({"stdout": stdout, "stderr": stderr, "success": success})
+
+
+def render_logs(key: str, stdout_label: str, stderr_label: str) -> None:
+    logs = st.session_state.get(key)
+    if not logs:
+        return
+
+    if logs.get("stdout"):
+        st.text_area(stdout_label, logs["stdout"], height=240, key=f"{key}_stdout")
+    if logs.get("stderr"):
+        st.text_area(stderr_label, logs["stderr"], height=240, key=f"{key}_stderr")
+
+
+def warn_if_empty(data_dir: str, *, context: str) -> None:
+    folder = Path(data_dir)
+    if not folder.exists():
+        st.warning(f"{context}: Ordner {folder} existiert nicht.")
+        return
+
+    files = [p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTS]
+    if not files:
+        st.warning(f"{context}: Keine Bilddateien in {folder} gefunden.")
+
+
+def load_optional_image(path: Path) -> Image.Image | None:
+    if not path.exists():
+        return None
+    try:
+        img = Image.open(path)
+        return img.copy()
+    except Exception:
+        return None
 
 
 def render_training_v1() -> None:
     st.subheader("V1 Training (Y / Cb / Cr)")
-    data_dir = st.text_input("Trainingsordner", "data")
+    data_dir = st.text_input("Trainingsordner", "data/v1")
+    st.caption("Hinweis: Bitte lege V1-Trainingsbilder in einem eigenen Ordner (z. B. data/v1) ab.")
+    warn_if_empty(data_dir, context="V1 Training")
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -89,53 +149,65 @@ def render_training_v1() -> None:
         use_phero = col_flags[2].checkbox("Pheromon aktiv", value=True)
 
     if st.button("V1 Training starten", type="primary"):
-        with st.spinner("Training läuft …"):
-            args = Namespace(
-                epochs=int(epochs),
-                patch=int(patch),
-                y_dict=int(y_dict),
-                cb_dict=int(cb_dict),
-                cr_dict=int(cr_dict),
-                v1_k_y=int(v1_k_y),
-                v1_k_cb=int(v1_k_cb),
-                v1_k_cr=int(v1_k_cr),
-                lr=float(lr),
-                lr_y=None,
-                lr_cb=None,
-                lr_cr=None,
-                patches=int(patches),
-                seed=int(seed),
-                max_size=int(max_size),
-                zca_eps=float(zca_eps),
-                zca_eps_chroma=float(zca_eps_chroma),
-                zca_patches=int(zca_patches),
-                no_dna=not use_dna,
-                no_methyl=not use_methyl,
-                no_phero=not use_phero,
-                beta_y=float(beta_y),
-                beta_cb=float(beta_cb),
-                beta_cr=float(beta_cr),
-                eta=float(eta),
-                tads=int(tads),
-                gamma=float(gamma),
-                tad_boost=float(tad_boost),
-                methyl_lr=float(methyl_lr),
-                methyl_decay=float(methyl_decay),
-                tau=float(tau),
-                evap=float(evap),
-                deposit=float(deposit),
-                phi=float(phi),
-                viz=bool(viz),
-                data_dir=data_dir,
-            )
-            logs = run_with_logs(train_v1_multi, args)
-        st.success("V1 Training abgeschlossen.")
-        st.text_area("Trainingslog", logs, height=300)
+        args = Namespace(
+            epochs=int(epochs),
+            patch=int(patch),
+            y_dict=int(y_dict),
+            cb_dict=int(cb_dict),
+            cr_dict=int(cr_dict),
+            v1_k_y=int(v1_k_y),
+            v1_k_cb=int(v1_k_cb),
+            v1_k_cr=int(v1_k_cr),
+            lr=float(lr),
+            lr_y=None,
+            lr_cb=None,
+            lr_cr=None,
+            patches=int(patches),
+            seed=int(seed),
+            max_size=int(max_size),
+            zca_eps=float(zca_eps),
+            zca_eps_chroma=float(zca_eps_chroma),
+            zca_patches=int(zca_patches),
+            no_dna=not use_dna,
+            no_methyl=not use_methyl,
+            no_phero=not use_phero,
+            beta_y=float(beta_y),
+            beta_cb=float(beta_cb),
+            beta_cr=float(beta_cr),
+            eta=float(eta),
+            tads=int(tads),
+            gamma=float(gamma),
+            tad_boost=float(tad_boost),
+            methyl_lr=float(methyl_lr),
+            methyl_decay=float(methyl_decay),
+            tau=float(tau),
+            evap=float(evap),
+            deposit=float(deposit),
+            phi=float(phi),
+            viz=bool(viz),
+            data_dir=data_dir,
+        )
+        with st.status("Training läuft …", expanded=True) as status:
+            status.write(f"Lade Daten aus {data_dir} …")
+            stdout, stderr, success = run_with_logs(train_v1_multi, args)
+            label = "V1 Training abgeschlossen" if success else "V1 Training fehlgeschlagen"
+            status.update(label=label, state="complete" if success else "error")
+        update_log_state("v1_logs", stdout, stderr, success)
+
+    logs = st.session_state.get("v1_logs")
+    if logs:
+        if logs.get("success") is True:
+            st.success("V1 Training abgeschlossen.")
+        elif logs.get("success") is False:
+            st.error("V1 Training fehlgeschlagen. Details siehe Logs.")
+    render_logs("v1_logs", "stdout (V1 Training)", "stderr (V1 Training)")
 
 
 def render_training_v2() -> None:
     st.subheader("V2 Training")
-    data_dir = st.text_input("Trainingsordner (V2)", "data", key="v2_data_dir")
+    data_dir = st.text_input("Trainingsordner (V2)", "data/v2", key="v2_data_dir")
+    st.caption("Hinweis: Nutze einen separaten Ordner für V2-Trainingsbilder (z. B. data/v2).")
+    warn_if_empty(data_dir, context="V2 Training")
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -180,39 +252,49 @@ def render_training_v2() -> None:
             use_phero = st.checkbox("Pheromon aktiv", value=True, key="v2_phero")
 
     if st.button("V2 Training starten", type="primary"):
-        with st.spinner("Training läuft …"):
-            args = Namespace(
-                s1_patch=int(s1_patch),
-                s1_stride=int(s1_stride),
-                v2_patch=int(v2_patch),
-                dict=int(dict_size),
-                k=int(k),
-                lr=float(lr),
-                epochs=int(epochs),
-                patches=int(patches),
-                seed=int(seed),
-                max_size=int(max_size),
-                no_dna=not use_dna,
-                no_methyl=not use_methyl,
-                no_phero=not use_phero,
-                beta_v2=float(beta_v2),
-                eta=float(eta),
-                tads=int(tads),
-                gamma=float(gamma),
-                tad_boost=float(tad_boost),
-                methyl_lr=float(methyl_lr),
-                methyl_decay=float(methyl_decay),
-                tau=float(tau),
-                evap=float(evap),
-                deposit=float(deposit),
-                phi=float(phi),
-                v1_k_y=int(v1_k_y),
-                beta_y=float(beta_y),
-                data_dir=data_dir,
-            )
-            logs = run_with_logs(train_v2, args)
-        st.success("V2 Training abgeschlossen.")
-        st.text_area("Trainingslog", logs, height=300)
+        args = Namespace(
+            s1_patch=int(s1_patch),
+            s1_stride=int(s1_stride),
+            v2_patch=int(v2_patch),
+            dict=int(dict_size),
+            k=int(k),
+            lr=float(lr),
+            epochs=int(epochs),
+            patches=int(patches),
+            seed=int(seed),
+            max_size=int(max_size),
+            no_dna=not use_dna,
+            no_methyl=not use_methyl,
+            no_phero=not use_phero,
+            beta_v2=float(beta_v2),
+            eta=float(eta),
+            tads=int(tads),
+            gamma=float(gamma),
+            tad_boost=float(tad_boost),
+            methyl_lr=float(methyl_lr),
+            methyl_decay=float(methyl_decay),
+            tau=float(tau),
+            evap=float(evap),
+            deposit=float(deposit),
+            phi=float(phi),
+            v1_k_y=int(v1_k_y),
+            beta_y=float(beta_y),
+            data_dir=data_dir,
+        )
+        with st.status("Training läuft …", expanded=True) as status:
+            status.write(f"Lade Daten aus {data_dir} …")
+            stdout, stderr, success = run_with_logs(train_v2, args)
+            label = "V2 Training abgeschlossen" if success else "V2 Training fehlgeschlagen"
+            status.update(label=label, state="complete" if success else "error")
+        update_log_state("v2_logs", stdout, stderr, success)
+
+    logs = st.session_state.get("v2_logs")
+    if logs:
+        if logs.get("success") is True:
+            st.success("V2 Training abgeschlossen.")
+        elif logs.get("success") is False:
+            st.error("V2 Training fehlgeschlagen. Details siehe Logs.")
+    render_logs("v2_logs", "stdout (V2 Training)", "stderr (V2 Training)")
 
 
 def render_reconstruction() -> None:
@@ -223,7 +305,7 @@ def render_reconstruction() -> None:
     with col1:
         patch = st.number_input("Patch", min_value=4, max_value=32, value=8, key="rec_patch")
         stride = st.number_input("Stride Y", min_value=1, max_value=16, value=4)
-        stride_chroma = st.number_input("Stride Chrominanz", min_value=1, max_value=32, value=8)
+        stride_chroma = st.number_input("Stride Chrominanz", min_value=1, max_value=32, value=4)
     with col2:
         v1_k_y = st.number_input("k-WTA Y", min_value=1, max_value=64, value=8, key="rec_k_y")
         v1_k_cb = st.number_input("k-WTA Cb", min_value=1, max_value=64, value=4, key="rec_k_cb")
@@ -243,6 +325,7 @@ def render_reconstruction() -> None:
     with col6:
         jitter_px = st.number_input("Jitter Pixel", min_value=0, max_value=10, value=2)
         seed = st.number_input("Seed", min_value=0, max_value=1_000_000, value=7, key="rec_seed")
+    anti_grid = st.checkbox("Anti-Grid-Filter aktiv", value=True)
 
     if st.button("Rekonstruktion starten", type="primary"):
         if uploaded is None:
@@ -270,17 +353,46 @@ def render_reconstruction() -> None:
                     jitter_px=int(jitter_px),
                     seed=int(seed),
                     out=str(output_path),
+                    anti_grid=bool(anti_grid),
                 )
-                with st.spinner("Rekonstruktion läuft …"):
-                    logs = run_with_logs(reconstruct_image, args)
-                st.text_area("Log", logs, height=200)
+                with st.status("Rekonstruktion läuft …", expanded=True) as status:
+                    status.write("Starte Pipeline …")
+                    stdout, stderr, success = run_with_logs(reconstruct_image, args)
+                    label = "Rekonstruktion abgeschlossen" if success else "Rekonstruktion fehlgeschlagen"
+                    status.update(label=label, state="complete" if success else "error")
+                update_log_state("rec_logs", stdout, stderr, success)
                 if output_path.exists():
-                    rec_img = Image.open(output_path)
+                    rec_img = Image.open(output_path).copy()
                     st.image(rec_img, caption="Rekonstruktion", use_column_width=True)
                     buf = io.BytesIO()
                     rec_img.save(buf, format="PNG")
                     st.download_button("Rekonstruktion herunterladen", buf.getvalue(), file_name="reconstruct.png")
+                    y_candidates = [
+                        output_path.with_name(output_path.stem + suffix)
+                        for suffix in ("_y.png", "_Y.png", "_lum.png")
+                    ]
+                    for candidate in y_candidates:
+                        y_img = load_optional_image(candidate)
+                        if y_img is None:
+                            continue
+                        st.image(y_img, caption="Rekonstruktion (Y-Kanal)", use_column_width=True)
+                        y_buf = io.BytesIO()
+                        y_img.save(y_buf, format="PNG")
+                        st.download_button(
+                            f"Y-Rekonstruktion herunterladen ({candidate.name})",
+                            y_buf.getvalue(),
+                            file_name=candidate.name,
+                            key=f"rec_y_dl_{candidate.name}",
+                        )
+                        break
 
+    logs = st.session_state.get("rec_logs")
+    if logs:
+        if logs.get("success") is True:
+            st.success("Rekonstruktion abgeschlossen.")
+        elif logs.get("success") is False:
+            st.error("Rekonstruktion fehlgeschlagen. Details siehe Logs.")
+    render_logs("rec_logs", "stdout (Rekonstruktion)", "stderr (Rekonstruktion)")
 
 def render_generation() -> None:
     st.subheader("Generierung")
@@ -301,6 +413,24 @@ def render_generation() -> None:
         beta_y = st.number_input("Beta Y", min_value=0.0, max_value=2.0, value=0.5, step=0.05, key="gen_beta_y")
     with col5:
         beta_v2 = st.number_input("Beta V2", min_value=0.0, max_value=2.0, value=0.5, step=0.05, key="gen_beta_v2")
+    anti_grid = st.checkbox("Anti-Grid-Filter aktiv", value=True, key="gen_anti_grid")
+
+    size_info = [f"- V1-only Ausgabe: {int(n * patch)} × {int(n * patch)} px"]
+    v2_exists = Path("v2_dictionary.npy").exists()
+    if v2_exists and Path("v2_meta.npz").exists():
+        try:
+            meta = np.load("v2_meta.npz")
+            v2_patch = int(meta["v2_patch"])
+            s1_patch = int(meta["s1_patch"])
+            size_info.append(
+                f"- Mit V2: {int(n * v2_patch * s1_patch)} × {int(n * v2_patch * s1_patch)} px"
+            )
+        except Exception as exc:  # noqa: BLE001 - nur Hinweis für UI
+            st.warning(f"V2-Metadaten konnten nicht gelesen werden: {exc}")
+    info_md = "\n".join(size_info)
+    st.markdown(f"**Ausgabegrößen**\n{info_md}")
+    if not v2_exists:
+        st.warning("v2_dictionary.npy fehlt – es wird automatisch die V1-only-Generierung verwendet.")
 
     if st.button("Generierung starten", type="primary"):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -316,10 +446,14 @@ def render_generation() -> None:
                 beta_y=float(beta_y),
                 beta_v2=float(beta_v2),
                 out=str(output_path),
+                anti_grid=bool(anti_grid),
             )
-            with st.spinner("Generierung läuft …"):
-                logs = run_with_logs(generate, args)
-            st.text_area("Log", logs, height=200)
+            with st.status("Generierung läuft …", expanded=True) as status:
+                status.write("Bereite Synthese vor …")
+                stdout, stderr, success = run_with_logs(generate, args)
+                label = "Generierung abgeschlossen" if success else "Generierung fehlgeschlagen"
+                status.update(label=label, state="complete" if success else "error")
+            update_log_state("gen_logs", stdout, stderr, success)
             if output_path.exists():
                 gen_img = Image.open(output_path)
                 st.image(gen_img, caption="Generiertes Bild", use_column_width=True)
@@ -327,6 +461,13 @@ def render_generation() -> None:
                 gen_img.save(buf, format="PNG")
                 st.download_button("Bild herunterladen", buf.getvalue(), file_name="synth.png")
 
+    logs = st.session_state.get("gen_logs")
+    if logs:
+        if logs.get("success") is True:
+            st.success("Generierung abgeschlossen.")
+        elif logs.get("success") is False:
+            st.error("Generierung fehlgeschlagen. Details siehe Logs.")
+    render_logs("gen_logs", "stdout (Generierung)", "stderr (Generierung)")
 
 def main() -> None:
     tab_v1, tab_v2, tab_rec, tab_gen = st.tabs([

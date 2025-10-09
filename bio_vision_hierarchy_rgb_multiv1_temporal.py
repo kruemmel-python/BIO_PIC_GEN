@@ -70,6 +70,38 @@ def save_image_rgb(arr: np.ndarray, path: Path) -> None:
     arr = np.clip(arr, 0.0, 1.0)
     Image.fromarray((arr * 255).astype(np.uint8), mode="RGB").save(path)
 
+
+def anti_grid_filter(img: np.ndarray, strength: float = 0.5) -> np.ndarray:
+    """Einfache Tiefpass-Glättung zur Reduktion von Patch-Gittern."""
+
+    if strength <= 0.0:
+        return img
+
+    def _smooth2d(channel: np.ndarray) -> np.ndarray:
+        pad = np.pad(channel, 1, mode="edge")
+        smooth = (
+            pad[:-2, :-2]
+            + pad[:-2, 1:-1]
+            + pad[:-2, 2:]
+            + pad[1:-1, :-2]
+            + pad[1:-1, 1:-1]
+            + pad[1:-1, 2:]
+            + pad[2:, :-2]
+            + pad[2:, 1:-1]
+            + pad[2:, 2:]
+        ) / 9.0
+        return smooth.astype(np.float32, copy=False)
+
+    if img.ndim == 2:
+        smooth = _smooth2d(img.astype(np.float32, copy=False))
+        return ((1.0 - strength) * img) + (strength * smooth)
+
+    if img.ndim == 3:
+        channels = [anti_grid_filter(img[..., c], strength) for c in range(img.shape[2])]
+        return np.stack(channels, axis=-1)
+
+    return img
+
 # ============================ Utilities: Patch-IO & Fenster ============================
 
 def sample_patches_gray(imgs: list[np.ndarray], n_patches: int, patch: int, rng: np.random.Generator) -> np.ndarray:
@@ -564,6 +596,8 @@ def reconstruct_image(args: argparse.Namespace) -> None:
     Cr_rec = v1Cr.decode_map(A_cr, Hcr, Wcr, stride=args.stride_chroma, window=args.window)
 
     out = np.asarray(merge_ycbcr_to_rgb(Y_rec, Cb_rec, Cr_rec), dtype=np.float32) / 255.0
+    if getattr(args, "anti_grid", False):
+        out = anti_grid_filter(out)
     save_image_rgb(out, Path(args.out))
     print(f"Rekonstruktion gespeichert: {args.out}")
 
@@ -607,6 +641,8 @@ def reconstruct_sequence(args: argparse.Namespace) -> None:
         Cr_rec = v1Cr.decode_map(A_cr, Hcr, Wcr, stride=args.stride_chroma, window=args.window)
 
         out = np.asarray(merge_ycbcr_to_rgb(Y_rec, Cb_rec, Cr_rec), dtype=np.float32) / 255.0
+        if getattr(args, "anti_grid", False):
+            out = anti_grid_filter(out)
         save_image_rgb(out, Path(args.out_dir) / f"reco_{idx:04d}.png")
     print(f"Sequenz-Rekos gespeichert in: {args.out_dir}")
 
@@ -671,6 +707,8 @@ def generate(args: argparse.Namespace) -> None:
                 patch_img = v1Y.zca.inverse(Xw).reshape(patch1, patch1)
                 patch_img = np.clip(patch_img, 0.0, 1.0)
                 canvas[gy*patch1:(gy+1)*patch1, gx*patch1:(gx+1)*patch1] = patch_img
+        if getattr(args, "anti_grid", False):
+            canvas = anti_grid_filter(canvas)
         rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
         save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
         print(f"Synthese gespeichert: {args.out}")
@@ -712,6 +750,8 @@ def generate(args: argparse.Namespace) -> None:
             y0 = gy*patch1; x0 = gx*patch1
             canvas[y0:y0+patch1, x0:x0+patch1] = patch_img
 
+    if getattr(args, "anti_grid", False):
+        canvas = anti_grid_filter(canvas)
     rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
     save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
     print(f"Synthese gespeichert: {args.out}")
@@ -740,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     p1.add_argument("--patches", type=int, default=2000)
     p1.add_argument("--seed", type=int, default=42)
     p1.add_argument("--max_size", type=int, default=640)
-    p1.add_argument("--data_dir", type=str, default="data")
+    p1.add_argument("--data_dir", type=str, default="data/v1")
     # ZCA
     p1.add_argument("--zca_eps", type=float, default=1e-3)
     p1.add_argument("--zca_eps_chroma", type=float, default=2e-3)
@@ -776,7 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--patches", type=int, default=4000)
     p2.add_argument("--seed", type=int, default=123)
     p2.add_argument("--max_size", type=int, default=640)
-    p2.add_argument("--data_dir", type=str, default="data")
+    p2.add_argument("--data_dir", type=str, default="data/v2")
     p2.add_argument("--no_dna", action="store_true")
     p2.add_argument("--no_methyl", action="store_true")
     p2.add_argument("--no_phero", action="store_true")
@@ -799,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("image", type=Path)
     r.add_argument("--patch", type=int, default=8)
     r.add_argument("--stride", type=int, default=4)
-    r.add_argument("--stride_chroma", type=int, default=8)
+    r.add_argument("--stride_chroma", type=int, default=4)
     r.add_argument("--v1_k_y", type=int, default=8)
     r.add_argument("--v1_k_cb", type=int, default=4)
     r.add_argument("--v1_k_cr", type=int, default=4)
@@ -813,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--jitter_px", type=int, default=2)
     r.add_argument("--seed", type=int, default=7)
     r.add_argument("--out", type=str, default="reconstruct.png")
+    r.add_argument("--anti_grid", action="store_true")
 
     # ---- reconstruct sequence ----
     rs = sub.add_parser("reconstruct_seq", help="Sequenz-Rekonstruktion mit TemporalPooling über Frames")
@@ -821,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--max_size", type=int, default=640)
     rs.add_argument("--patch", type=int, default=8)
     rs.add_argument("--stride", type=int, default=4)
-    rs.add_argument("--stride_chroma", type=int, default=8)
+    rs.add_argument("--stride_chroma", type=int, default=4)
     rs.add_argument("--v1_k_y", type=int, default=8)
     rs.add_argument("--v1_k_cb", type=int, default=4)
     rs.add_argument("--v1_k_cr", type=int, default=4)
@@ -832,6 +873,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--tp_len", type=int, default=3)
     rs.add_argument("--tp_mode", type=str, default="avg", choices=["max","avg"])
     rs.add_argument("--max_frames", type=int, default=9999)
+    rs.add_argument("--anti_grid", action="store_true")
 
     # ---- generate ----
     g = sub.add_parser("generate", help="Bild generieren (V1(Y) oder V2→V1(Y)); Chrominanz neutral 0.5")
@@ -845,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--beta_y", type=float, default=0.5)
     g.add_argument("--beta_v2", type=float, default=0.5)
     g.add_argument("--out", type=str, default="synth.png")
+    g.add_argument("--anti_grid", action="store_true")
 
     args = parser.parse_args(argv)
 
