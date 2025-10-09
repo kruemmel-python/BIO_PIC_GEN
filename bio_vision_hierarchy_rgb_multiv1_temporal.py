@@ -172,7 +172,8 @@ class DNATopology:
             co /= co.max()
         self.C = (1.0 - self.eta) * self.C + self.eta * co
         np.fill_diagonal(self.C, self.C.diagonal() + 0.01)
-        self.C /= self.C.sum(axis=1, keepdims=True)
+        self.C /= self.C.sum(axis=1, keepdims=True)  # << hier war der Bug
+
 
 @dataclass
 class MethylNet:
@@ -256,12 +257,22 @@ class Dictionary:
         return C
 
     def encode(self, X: np.ndarray) -> np.ndarray:
+        # Voraktivierung
         a = X @ self.D
+        # ReLU stabilisiert Energie (keine negativen Gewinner)
+        a = np.maximum(a, 0.0)
+
+        # Topologie- und Modulations-Support
         Ceff = self._contacts_eff()
         if Ceff is not None and self.topo is not None and self.topo.beta > 0.0:
             a = a + self.topo.beta * (a @ Ceff)
         if self.methyl is not None and self.methyl.tau > 0.0:
             a = self.methyl.modulate(a)
+
+        # Nach Modulation erneut rectifizieren (keine negativen Leaks)
+        a = np.maximum(a, 0.0)
+
+        # k-WTA
         return k_wta(a, self.k)
 
     def decode(self, A: np.ndarray) -> np.ndarray:
@@ -272,6 +283,12 @@ class Dictionary:
         X_hat = self.decode(A)
         E = X - X_hat
         rmse = float(np.sqrt((E**2).mean()))
+
+        # Adaptives LR-Annealing bei Verschlechterung
+        if rmse > self.last_rmse + 1e-3:
+            self.lr = max(1e-4, 0.8 * self.lr)
+
+        # Oja-Update spaltenweise
         B, n = X.shape
         _, m = A.shape
         for j in range(m):
@@ -281,12 +298,15 @@ class Dictionary:
             grad = (y * (X - y * self.D[:, j])).mean(axis=0)
             self.D[:, j] += self.lr * grad
             self.D[:, j] /= (np.linalg.norm(self.D[:, j]) + 1e-8)
+
+        # Hebb/Modulatoren/Pheromone
         if self.topo is not None:
             self.topo.hebbian_update(A)
         if self.methyl is not None:
             self.methyl.update(A)
         if self.phero is not None:
             self.phero.update(A, reward=max(0.0, self.last_rmse - rmse))
+
         self.last_rmse = rmse
         return rmse
 
@@ -417,20 +437,22 @@ def train_v1_multi(args: argparse.Namespace) -> None:
     np.save("v1_cr_zca_mu.npy", zca_cr.mu);np.save("v1_cr_zca_W.npy", zca_cr.W);np.save("v1_cr_zca_Winv.npy", zca_cr.W_inv)
 
     # --- Modelle je Kanal ---
-    def mk_dic(mdict: int, k: int, topo_beta: float, seed_off: int) -> tuple[Dictionary, DNATopology|None, MethylNet|None, PheroNet|None]:
+    def mk_dic(mdict: int, k: int, topo_beta: float, seed_off: int,
+               lr_override: float | None = None) -> tuple[Dictionary, DNATopology|None, MethylNet|None, PheroNet|None]:
         topo = DNATopology.create(m=mdict, tads=args.tads, gamma=args.gamma, tad_boost=args.tad_boost,
                                   eta=args.eta, beta=topo_beta, seed=args.seed+seed_off) if not args.no_dna else None
         methyl = MethylNet.create(m=mdict, methyl_lr=args.methyl_lr, decay=args.methyl_decay, tau=args.tau) \
                  if not args.no_methyl else None
         phero  = PheroNet.create(m=mdict, evap=args.evap, deposit=args.deposit) \
                  if not args.no_phero else None
-        D = Dictionary.create(n=args.patch*args.patch, m=mdict, lr=args.lr, k=k,
+        lr_eff = lr_override if (lr_override is not None) else args.lr
+        D = Dictionary.create(n=args.patch*args.patch, m=mdict, lr=lr_eff, k=k,
                               topo=topo, methyl=methyl, phero=phero, phi=args.phi, seed=args.seed+seed_off)
         return D, topo, methyl, phero
 
-    dic_y,  topo_y,  methyl_y,  phero_y  = mk_dic(args.y_dict,  args.v1_k_y,  args.beta_y,  0)
-    dic_cb, topo_cb, methyl_cb, phero_cb = mk_dic(args.cb_dict, args.v1_k_cb, args.beta_cb, 1)
-    dic_cr, topo_cr, methyl_cr, phero_cr = mk_dic(args.cr_dict, args.v1_k_cr, args.beta_cr, 2)
+    dic_y,  topo_y,  methyl_y,  phero_y  = mk_dic(args.y_dict,  args.v1_k_y,  args.beta_y,  0, args.lr_y)
+    dic_cb, topo_cb, methyl_cb, phero_cb = mk_dic(args.cb_dict, args.v1_k_cb, args.beta_cb, 1, args.lr_cb)
+    dic_cr, topo_cr, methyl_cr, phero_cr = mk_dic(args.cr_dict, args.v1_k_cr, args.beta_cr, 2, args.lr_cr)
 
     # --- Training je Kanal ---
     def train_channel(planes: list[np.ndarray], zca: ZCA, dic: Dictionary, name: str) -> None:
@@ -595,10 +617,9 @@ def train_v2(args: argparse.Namespace) -> None:
     ims = load_rgb_images(Path("data"), max_size=args.max_size)
     Y_imgs = [rgb_to_ycbcr(im)[0] for im in ims]
 
-    # V1(Y) laden
+    # V1(Y) laden (ohne beta_y-Flag hier – nutzen Default im Loader)
     patch = args.s1_patch
     v1Y = load_v1_channel("v1_y", patch, k=args.v1_k_y)
-
 
     # V2 erstellen
     m1 = v1Y.dic.D.shape[1]
@@ -613,7 +634,6 @@ def train_v2(args: argparse.Namespace) -> None:
 
     # Training
     for ep in range(1, args.epochs+1):
-        # wähle einige Bilder → V1-Encodes
         sel = min(len(Y_imgs), 8)
         imgs_sel = [Y_imgs[rng.integers(0, len(Y_imgs))] for _ in range(sel)]
         X_list = []
@@ -623,6 +643,7 @@ def train_v2(args: argparse.Namespace) -> None:
         X = np.vstack(X_list)
         rmse = v2.step_oja(X)
         print(f"[V2 Ep {ep:03d}] RMSE={rmse:.4f}")
+
     # speichern
     np.save("v2_dictionary.npy", v2.D.astype(np.float32))
     if topo  is not None: np.save("v2_contacts.npy", topo.C.astype(np.float32))
@@ -712,6 +733,10 @@ def main(argv: list[str] | None = None) -> int:
     p1.add_argument("--v1_k_cb", type=int, default=4)
     p1.add_argument("--v1_k_cr", type=int, default=4)
     p1.add_argument("--lr", type=float, default=0.5)
+    # Kanal-spezifische LRs (optional)
+    p1.add_argument("--lr_y", type=float, default=None)
+    p1.add_argument("--lr_cb", type=float, default=None)
+    p1.add_argument("--lr_cr", type=float, default=None)
     p1.add_argument("--patches", type=int, default=2000)
     p1.add_argument("--seed", type=int, default=42)
     p1.add_argument("--max_size", type=int, default=640)
@@ -766,7 +791,7 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--phi", type=float, default=0.5)
     p2.add_argument("--v1_k_y", type=int, default=8)
     p2.add_argument("--beta_y", type=float, default=0.5)
-    
+
     # ---- reconstruct single ----
     r = sub.add_parser("reconstruct", help="Einzelbild rekonstruieren (multi-V1 + optional Jitter-Pooling)")
     r.add_argument("image", type=Path)
