@@ -422,7 +422,7 @@ def fit_zca_plane(planes: list[np.ndarray], patch: int, n_patches: int, eps: flo
 
 def train_v1_multi(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(args.seed)
-    ims = load_rgb_images(Path("data"), max_size=args.max_size)
+    ims = load_rgb_images(Path(args.data_dir), max_size=args.max_size)
     Y_list, Cb_list, Cr_list = [], [], []
     for im in ims:
         Y, Cb, Cr = rgb_to_ycbcr(im)
@@ -614,7 +614,7 @@ def reconstruct_sequence(args: argparse.Namespace) -> None:
 
 def train_v2(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(args.seed)
-    ims = load_rgb_images(Path("data"), max_size=args.max_size)
+    ims = load_rgb_images(Path(args.data_dir), max_size=args.max_size)
     Y_imgs = [rgb_to_ycbcr(im)[0] for im in ims]
 
     # V1(Y) laden (ohne beta_y-Flag hier – nutzen Default im Loader)
@@ -740,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
     p1.add_argument("--patches", type=int, default=2000)
     p1.add_argument("--seed", type=int, default=42)
     p1.add_argument("--max_size", type=int, default=640)
+    p1.add_argument("--data_dir", type=str, default="data")
     # ZCA
     p1.add_argument("--zca_eps", type=float, default=1e-3)
     p1.add_argument("--zca_eps_chroma", type=float, default=2e-3)
@@ -775,6 +776,7 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--patches", type=int, default=4000)
     p2.add_argument("--seed", type=int, default=123)
     p2.add_argument("--max_size", type=int, default=640)
+    p2.add_argument("--data_dir", type=str, default="data")
     p2.add_argument("--no_dna", action="store_true")
     p2.add_argument("--no_methyl", action="store_true")
     p2.add_argument("--no_phero", action="store_true")
