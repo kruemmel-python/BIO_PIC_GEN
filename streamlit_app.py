@@ -86,12 +86,16 @@ def _render_profile_controls(kind: str, defaults: dict[str, object], *, title: s
     _ensure_defaults(kind, defaults)
     profiles = _load_profiles(kind)
 
-    select_key = f"{kind}_profile_select"
-    if select_key not in st.session_state:
-        st.session_state[select_key] = "Standard"
-
+    select_state_key = f"{kind}_profile_select"
     options = ["Standard"] + sorted(name for name in profiles if name != "Standard")
-    selected = st.selectbox(f"Profil auswählen ({title})", options, key=select_key)
+    current = st.session_state.get(select_state_key, "Standard")
+    if current not in options:
+        current = "Standard"
+
+    selected = st.selectbox(
+        f"Profil auswählen ({title})", options, index=options.index(current)
+    )
+    st.session_state[select_state_key] = selected
 
     new_name = st.text_input(
         "Profil speichern als", key=f"{kind}_profile_save_as", placeholder="Name eingeben"
@@ -110,8 +114,8 @@ def _render_profile_controls(kind: str, defaults: dict[str, object], *, title: s
         else:
             profiles[target] = _current_settings(kind, defaults)
             _save_profiles(kind, profiles)
-            st.session_state[select_key] = target
-            st.session_state[f"{kind}_profile_save_as"] = ""
+            st.session_state[select_state_key] = target
+            selected = target
             st.success(f"Profil '{target}' gespeichert.")
 
     if col_delete.button("Profil löschen", key=f"{kind}_profile_delete"):
@@ -122,7 +126,8 @@ def _render_profile_controls(kind: str, defaults: dict[str, object], *, title: s
         else:
             profiles.pop(selected, None)
             _save_profiles(kind, profiles)
-            st.session_state[select_key] = "Standard"
+            st.session_state[select_state_key] = "Standard"
+            selected = "Standard"
             st.success(f"Profil '{selected}' gelöscht.")
 
 
