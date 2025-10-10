@@ -708,72 +708,128 @@ def train_v2(args: argparse.Namespace) -> None:
     print("V2 gespeichert.")
 
 def generate(args: argparse.Namespace) -> None:
-    # Für Einfachheit: V1(Y) (und optional V2) wie in vorheriger Version; Chrominanz neutral (0.5)
+    """Synthese-Bilder aus trainierten Hierarchien erzeugen."""
+
+    out_path = Path(args.out)
     v1Y = load_v1_channel("v1_y", args.patch, k=args.v1_k_y, beta_def=args.beta_y)
     patch1 = v1Y.patch
-    # V2 vorhanden?
-    if not Path("v2_dictionary.npy").exists():
-        n = args.n
-        canvas = np.zeros((n*patch1, n*patch1), dtype=np.float32)
-        rng = np.random.default_rng(args.seed)
-        m1 = v1Y.dic.D.shape[1]
+    m1_total = v1Y.dic.D.shape[1]
+    if m1_total <= 0:
+        raise ValueError("V1-Wörterbuch besitzt keine Atome.")
+
+    k1_req = int(args.v1_k_y)
+    if k1_req > m1_total:
+        print(
+            f"Warnung: v1_k_y {k1_req} übersteigt die Wörterbuchgröße {m1_total}; verwende {m1_total}."
+        )
+    k1 = max(1, min(k1_req, m1_total))
+
+    def synthesize_from_v1(n: int) -> None:
+        canvas = np.zeros((n * patch1, n * patch1), dtype=np.float32)
+        rng_local = np.random.default_rng(args.seed)
         for gy in range(n):
             for gx in range(n):
-                A = np.zeros((1, m1), dtype=np.float32)
-                idx = rng.choice(m1, size=args.v1_k_y, replace=False)
-                A[0, idx] = rng.normal(0.0, args.alpha, size=len(idx)).astype(np.float32)
+                A = np.zeros((1, m1_total), dtype=np.float32)
+                idx = rng_local.choice(m1_total, size=k1, replace=False)
+                A[0, idx] = rng_local.normal(0.0, args.alpha, size=k1).astype(np.float32)
                 Xw = v1Y.dic.decode(A)
                 patch_img = v1Y.zca.inverse(Xw).reshape(patch1, patch1)
                 patch_img = np.clip(patch_img, 0.0, 1.0)
-                canvas[gy*patch1:(gy+1)*patch1, gx*patch1:(gx+1)*patch1] = patch_img
+                canvas[
+                    gy * patch1 : (gy + 1) * patch1,
+                    gx * patch1 : (gx + 1) * patch1,
+                ] = patch_img
+
         if getattr(args, "anti_grid", False):
-            canvas = anti_grid_filter(canvas)
-        rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
-        save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
-        print(f"Synthese gespeichert: {args.out}")
+            canvas[:] = anti_grid_filter(canvas)
+        rgb = merge_ycbcr_to_rgb(
+            canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5)
+        )
+        save_image_rgb(np.asarray(rgb, dtype=np.float32) / 255.0, out_path)
+        print(f"Synthese gespeichert: {out_path}")
+
+    if not Path("v2_dictionary.npy").exists():
+        synthesize_from_v1(int(args.n))
         return
 
-    # Mit V2
     v2_D = np.load("v2_dictionary.npy").astype(np.float32)
     meta = np.load("v2_meta.npz")
-    v2_patch = int(meta["v2_patch"]); m1 = int(meta["m1"])
+    v2_patch = int(meta["v2_patch"])
+    m1_meta = int(meta["m1"])
+    if m1_meta != m1_total:
+        print(
+            "Warnung: V2 wurde mit einem V1-Wörterbuch der Größe"
+            f" {m1_meta} trainiert, aktuelles V1 hat {m1_total}. Fallback auf V1-only."
+        )
+        synthesize_from_v1(int(args.n))
+        return
+
     topo = methyl = phero = None
     if Path("v2_contacts.npy").exists():
-        topo = DNATopology(C=np.load("v2_contacts.npy").astype(np.float32), eta=0.0, beta=args.beta_v2, gamma=1.2, tad_boost=1.5)
+        topo = DNATopology(
+            C=np.load("v2_contacts.npy").astype(np.float32),
+            eta=0.0,
+            beta=args.beta_v2,
+            gamma=1.2,
+            tad_boost=1.5,
+        )
     if Path("v2_methyl.npy").exists():
-        methyl = MethylNet(m=np.load("v2_methyl.npy").astype(np.float32), methyl_lr=0.0, decay=0.0, tau=0.3)
+        methyl = MethylNet(
+            m=np.load("v2_methyl.npy").astype(np.float32),
+            methyl_lr=0.0,
+            decay=0.0,
+            tau=0.3,
+        )
     if Path("v2_phero.npy").exists():
-        phero = PheroNet(P=np.load("v2_phero.npy").astype(np.float32), evap=0.0, deposit=0.0)
+        phero = PheroNet(
+            P=np.load("v2_phero.npy").astype(np.float32),
+            evap=0.0,
+            deposit=0.0,
+        )
 
-    dic2 = Dictionary(D=v2_D, lr=0.0, k=args.v2_k, topo=topo, methyl=methyl, phero=phero, phi=args.phi)
+    v2_atoms = v2_D.shape[1]
+    if v2_atoms <= 0:
+        raise ValueError("V2-Wörterbuch besitzt keine Atome.")
+    k2_req = int(args.v2_k)
+    if k2_req > v2_atoms:
+        print(
+            f"Warnung: v2_k {k2_req} übersteigt die Wörterbuchgröße {v2_atoms}; verwende {v2_atoms}."
+        )
+    k2 = max(1, min(k2_req, v2_atoms))
+
+    dic2 = Dictionary(D=v2_D, lr=0.0, k=k2, topo=topo, methyl=methyl, phero=phero, phi=args.phi)
     rng = np.random.default_rng(args.seed)
-    H = W = args.n
-    gridA = np.zeros((H*v2_patch, W*v2_patch, m1), dtype=np.float32)
+    H = W = int(args.n)
+    gridA = np.zeros((H * v2_patch, W * v2_patch, m1_total), dtype=np.float32)
     for y in range(H):
         for x in range(W):
-            A2 = np.zeros((1, v2_D.shape[1]), dtype=np.float32)
-            idx = rng.choice(v2_D.shape[1], size=args.v2_k, replace=False)
-            A2[0, idx] = rng.normal(0.0, args.alpha, size=len(idx)).astype(np.float32)
-            recA = dic2.decode(A2).reshape(v2_patch, v2_patch, m1)
+            A2 = np.zeros((1, v2_atoms), dtype=np.float32)
+            idx = rng.choice(v2_atoms, size=k2, replace=False)
+            A2[0, idx] = rng.normal(0.0, args.alpha, size=k2).astype(np.float32)
+            recA = dic2.decode(A2).reshape(v2_patch, v2_patch, m1_total)
             recA = np.clip(recA, 0.0, None)
-            gridA[y*v2_patch:(y+1)*v2_patch, x*v2_patch:(x+1)*v2_patch, :] = recA
+            gridA[
+                y * v2_patch : (y + 1) * v2_patch,
+                x * v2_patch : (x + 1) * v2_patch,
+                :,
+            ] = recA
 
-    # V1-Decoder pro Aktivierungszelle
-    canvas = np.zeros((H*v2_patch*patch1, W*v2_patch*patch1), dtype=np.float32)
-    for gy in range(H*v2_patch):
-        for gx in range(W*v2_patch):
+    canvas = np.zeros((H * v2_patch * patch1, W * v2_patch * patch1), dtype=np.float32)
+    for gy in range(H * v2_patch):
+        for gx in range(W * v2_patch):
             A1 = gridA[gy, gx, :][None, :]
             Xw = v1Y.dic.decode(A1)
             patch_img = v1Y.zca.inverse(Xw).reshape(patch1, patch1)
             patch_img = np.clip(patch_img, 0.0, 1.0)
-            y0 = gy*patch1; x0 = gx*patch1
-            canvas[y0:y0+patch1, x0:x0+patch1] = patch_img
+            y0 = gy * patch1
+            x0 = gx * patch1
+            canvas[y0 : y0 + patch1, x0 : x0 + patch1] = patch_img
 
     if getattr(args, "anti_grid", False):
         canvas = anti_grid_filter(canvas)
     rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
-    save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
-    print(f"Synthese gespeichert: {args.out}")
+    save_image_rgb(np.asarray(rgb, dtype=np.float32) / 255.0, out_path)
+    print(f"Synthese gespeichert: {out_path}")
 
 # ============================ CLI ============================
 

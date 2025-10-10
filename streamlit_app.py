@@ -1066,7 +1066,34 @@ def render_generation() -> None:
         beta_v2 = st.number_input("Beta V2", min_value=0.0, max_value=2.0, value=0.5, step=0.05, key="gen_beta_v2")
     anti_grid = st.checkbox("Anti-Grid-Filter aktiv", value=True, key="gen_anti_grid")
 
-    size_info = [f"- V1-only Ausgabe: {int(n * patch)} × {int(n * patch)} px"]
+    actual_patch = None
+    dic_path = Path("v1_y_dictionary.npy")
+    if dic_path.exists():
+        try:
+            dic = np.load(dic_path, mmap_mode="r")
+            feats = int(dic.shape[0])
+            inferred = int(round(float(np.sqrt(feats))))
+            if inferred * inferred == feats:
+                actual_patch = inferred
+            else:
+                st.warning(
+                    "Patchgröße des V1-Wörterbuchs konnte nicht eindeutig bestimmt werden."
+                )
+        except Exception as exc:  # noqa: BLE001 - reine UI-Info
+            st.warning(f"V1-Wörterbuch konnte nicht gelesen werden: {exc}")
+        finally:
+            try:
+                del dic  # type: ignore[name-defined]
+            except Exception:
+                pass
+
+    patch_for_size = int(actual_patch or patch)
+    size_line = (
+        f"- V1-only Ausgabe: {int(n * patch_for_size)} × {int(n * patch_for_size)} px"
+    )
+    if actual_patch and actual_patch != int(patch):
+        size_line += f" (tatsächliche Patchgröße: {actual_patch})"
+    size_info = [size_line]
     v2_exists = Path("v2_dictionary.npy").exists()
     if v2_exists and Path("v2_meta.npz").exists():
         try:
