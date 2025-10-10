@@ -372,32 +372,30 @@ class V1Channel:
 
     def encode_map(self, plane: np.ndarray, stride: int, tp: TemporalPooler | None = None,
                    jitters: list[tuple[float,int,int]] | None = None) -> tuple[np.ndarray, int, int]:
-        """
-        Encodiert ein 2D-Plane in ein Aktivierungsraster (H*W, m).
-        Optional: über mehrere Jitter/Frames encodieren und temporal poolen.
-        """
+        """Encodiert ein 2D-Plane in ein Aktivierungsraster (H*W, m)."""
         h, w = plane.shape
+        if h < self.patch or w < self.patch:
+            raise ValueError("Plane kleiner als Patch-Größe.")
         H = (h - self.patch) // stride + 1
         W = (w - self.patch) // stride + 1
-        m = self.dic.D.shape[1]
-        A = np.zeros((H*W, m), dtype=np.float32)
+        if H <= 0 or W <= 0:
+            raise ValueError("Ungültige Kombination aus Patch-Größe und Stride für das gegebene Bild.")
 
-        def encode_once(arr2d: np.ndarray) -> np.ndarray:
-            idx = 0
-            A1 = np.zeros_like(A)
-            for gy in range(H):
-                for gx in range(W):
-                    y = gy*stride; x = gx*stride
-                    crop = arr2d[y:y+self.patch, x:x+self.patch].reshape(1, -1)
-                    Xw = self.zca.transform(crop)
-                    a = self.dic.encode(Xw)
-                    A1[idx] = a.squeeze(0); idx += 1
-            return A1
+        def windows_to_codes(windows: np.ndarray) -> np.ndarray:
+            patches = windows.reshape(-1, self.patch * self.patch).astype(np.float32, copy=False)
+            Xw = self.zca.transform(patches)
+            return self.dic.encode(Xw)
 
+        base_windows = np.lib.stride_tricks.sliding_window_view(plane, (self.patch, self.patch))
+        base_windows = base_windows[::stride, ::stride]
+        if base_windows.shape[0] < H or base_windows.shape[1] < W:
+            raise ValueError("Bild liefert zu wenige Fenster für die berechnete Karte.")
+        base_windows = base_windows[:H, :W]
+        base_encode = windows_to_codes(base_windows)
         if tp is None or (jitters is None or len(jitters) == 0):
-            return encode_once(plane), H, W
+            return base_encode, H, W
 
-        encs = []
+        encs = [base_encode]
         for deg, dx, dy in jitters:
             im = Image.fromarray((np.clip(plane, 0, 1)*255).astype(np.uint8), mode="L")
             if abs(deg) > 0.1:
@@ -406,7 +404,11 @@ class V1Channel:
                 im = ImageOps.expand(im, border=(max(0,dx), max(0,dy), max(0,-dx), max(0,-dy)), fill=0)
                 im = im.crop((max(0,dx), max(0,dy), max(0,dx)+plane.shape[1], max(0,dy)+plane.shape[0]))
             arr = np.asarray(im, dtype=np.float32) / 255.0
-            encs.append(encode_once(arr))
+            windows = np.lib.stride_tricks.sliding_window_view(arr, (self.patch, self.patch))
+            windows = windows[::stride, ::stride]
+            if windows.shape[0] < H or windows.shape[1] < W:
+                raise ValueError("Jitter erzeugt kleinere Karte als erwartet.")
+            encs.append(windows_to_codes(windows[:H, :W]))
         A_pool = tp.pool(encs)
         return A_pool, H, W
 
@@ -417,17 +419,30 @@ class V1Channel:
         out = np.zeros((h, w), dtype=np.float32)
         wsum = np.zeros_like(out)
         win = hann2d(self.patch) if window == "hann" else np.ones((self.patch, self.patch), dtype=np.float32)
-        idx = 0
-        for gy in range(H):
-            for gx in range(W):
-                y = gy*stride; x = gx*stride
-                a = A[idx:idx+1, :]
-                Xw = self.dic.decode(a)
-                rec = self.zca.inverse(Xw).reshape(self.patch, self.patch)
-                rec = np.clip(rec, 0.0, 1.0)
-                out[y:y+self.patch, x:x+self.patch] += rec * win
-                wsum[y:y+self.patch, x:x+self.patch] += win
-                idx += 1
+
+        decoded = self.dic.decode(A.astype(np.float32, copy=False))
+        patches = self.zca.inverse(decoded).reshape(H, W, self.patch, self.patch)
+        patches = np.clip(patches, 0.0, 1.0)
+        weighted = patches * win[None, None, :, :]
+
+        stride_y, stride_x = out.strides
+        view_shape = (H, W, self.patch, self.patch)
+        out_view = np.lib.stride_tricks.as_strided(
+            out,
+            shape=view_shape,
+            strides=(stride * stride_y, stride * stride_x, stride_y, stride_x),
+            writeable=True,
+        )
+        wsum_view = np.lib.stride_tricks.as_strided(
+            wsum,
+            shape=view_shape,
+            strides=(stride * stride_y, stride * stride_x, stride_y, stride_x),
+            writeable=True,
+        )
+
+        out_view[...] += weighted
+        wsum_view[...] += win[None, None, :, :]
+
         out /= (wsum + 1e-8)
         return np.clip(out, 0.0, 1.0)
 
