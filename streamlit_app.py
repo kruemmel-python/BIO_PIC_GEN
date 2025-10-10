@@ -240,8 +240,8 @@ REC_DEFAULTS: dict[str, object] = {
 GEN_DEFAULTS: dict[str, object] = {
     "n": 6,
     "patch": 8,
-    "v1_k_y": 8,
-    "v2_k": 8,
+    "v1k": 8,
+    "v2k": 8,
     "alpha": 1.0,
     "seed": 777,
     "phi": 0.5,
