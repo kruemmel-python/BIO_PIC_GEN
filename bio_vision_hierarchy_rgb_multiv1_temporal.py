@@ -544,6 +544,25 @@ def train_v1_multi(args: argparse.Namespace) -> None:
 def load_v1_channel(prefix: str, patch: int, k: int, beta_def: float = 0.5) -> V1Channel:
     D   = np.load(f"{prefix}_dictionary.npy").astype(np.float32)
     mu  = np.load(f"{prefix}_zca_mu.npy"); W = np.load(f"{prefix}_zca_W.npy"); Winv = np.load(f"{prefix}_zca_Winv.npy")
+
+    # Patch-Größe aus dem Wörterbuch ableiten (robuster gegen falsche CLI-Parameter).
+    n_feats = D.shape[0]
+    patch_inferred = int(round(math.sqrt(n_feats)))
+    if patch_inferred * patch_inferred != n_feats:
+        raise ValueError(
+            f"{prefix}: Wörterbuch mit {n_feats} Features kann keiner quadratischen Patch-Größe zugeordnet werden."
+        )
+    if patch != patch_inferred:
+        print(
+            f"Warnung: {prefix} wurde mit Patch {patch_inferred} trainiert, Argument {patch} wird ignoriert."
+        )
+    patch = patch_inferred
+
+    if mu.shape[0] != n_feats or W.shape[0] != n_feats or W.shape[1] != n_feats:
+        raise ValueError(
+            f"{prefix}: ZCA-Parameter passen nicht zur Patch-Größe ({mu.shape[0]} ≠ {n_feats})."
+        )
+
     zca = ZCA(mu=mu, W=W, W_inv=Winv)
     topo = methyl = phero = None
     if Path(f"{prefix}_contacts.npy").exists():
