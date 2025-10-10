@@ -82,6 +82,24 @@ def _apply_profile(kind: str, defaults: dict[str, object], profiles: dict[str, d
         st.session_state[state_key] = data.get(key, default)
 
 
+def _apply_profile_mapping(
+    *,
+    profiles: dict[str, dict],
+    defaults: dict[str, object],
+    profile_name: str,
+    mapping: dict[str, str],
+) -> dict[str, object] | None:
+    """Überträgt Werte eines Profils auf andere Session-State-Keys."""
+
+    data = defaults if profile_name == "Standard" else profiles.get(profile_name)
+    if data is None:
+        return None
+    for source_key, target_state in mapping.items():
+        if source_key in data:
+            st.session_state[target_state] = data[source_key]
+    return data
+
+
 def _render_profile_controls(kind: str, defaults: dict[str, object], *, title: str) -> None:
     _ensure_defaults(kind, defaults)
     profiles = _load_profiles(kind)
@@ -216,6 +234,22 @@ REC_DEFAULTS: dict[str, object] = {
     "jitter_px": 2,
     "seed": 7,
     "anti_grid": True,
+}
+
+
+GEN_DEFAULTS: dict[str, object] = {
+    "n": 6,
+    "patch": 8,
+    "v1_k_y": 8,
+    "v2_k": 8,
+    "alpha": 1.0,
+    "seed": 777,
+    "phi": 0.5,
+    "beta_y": 0.5,
+    "beta_v2": 0.5,
+    "anti_grid": True,
+    "profile_v1": "Standard",
+    "profile_v2": "Standard",
 }
 
 
@@ -1047,24 +1081,147 @@ def render_reconstruction() -> None:
 
 def render_generation() -> None:
     st.subheader("Generierung")
+    _ensure_defaults("gen", GEN_DEFAULTS)
+
+    v1_profiles = _load_profiles("v1")
+    v2_profiles = _load_profiles("v2")
+
+    with st.expander("Profile aus Training übernehmen", expanded=False):
+        col_v1, col_v2 = st.columns(2)
+        with col_v1:
+            v1_options = ["Standard"] + sorted(name for name in v1_profiles if name != "Standard")
+            current_v1 = st.session_state.get("gen_profile_v1", "Standard")
+            if current_v1 not in v1_options:
+                current_v1 = "Standard"
+                st.session_state["gen_profile_v1"] = "Standard"
+            selected_v1 = st.selectbox(
+                "V1-Profil", v1_options, index=v1_options.index(current_v1), key="gen_profile_v1"
+            )
+            st.caption("Übernimmt Patch, k-WTA und Beta aus dem gewählten V1-Profil.")
+            if st.button("V1-Profil übernehmen", key="gen_apply_v1_profile"):
+                data = _apply_profile_mapping(
+                    profiles=v1_profiles,
+                    defaults=V1_DEFAULTS,
+                    profile_name=selected_v1,
+                    mapping={
+                        "patch": "gen_patch",
+                        "k_y": "gen_v1k",
+                        "beta_y": "gen_beta_y",
+                    },
+                )
+                if data is None:
+                    st.warning(f"Profil '{selected_v1}' konnte nicht geladen werden.")
+                else:
+                    st.success(f"V1-Einstellungen aus Profil '{selected_v1}' übernommen.")
+        with col_v2:
+            v2_options = ["Standard"] + sorted(name for name in v2_profiles if name != "Standard")
+            current_v2 = st.session_state.get("gen_profile_v2", "Standard")
+            if current_v2 not in v2_options:
+                current_v2 = "Standard"
+                st.session_state["gen_profile_v2"] = "Standard"
+            selected_v2 = st.selectbox(
+                "V2-Profil", v2_options, index=v2_options.index(current_v2), key="gen_profile_v2"
+            )
+            st.caption(
+                "Übernimmt k-Werte und Modulationsparameter aus dem gewählten V2-Profil"
+                " (inkl. Beta Y, falls gesetzt)."
+            )
+            if st.button("V2-Profil übernehmen", key="gen_apply_v2_profile"):
+                data = _apply_profile_mapping(
+                    profiles=v2_profiles,
+                    defaults=V2_DEFAULTS,
+                    profile_name=selected_v2,
+                    mapping={
+                        "k": "gen_v2k",
+                        "beta_v2": "gen_beta_v2",
+                        "phi": "gen_phi",
+                        "beta_y": "gen_beta_y",
+                        "v1_k_y": "gen_v1k",
+                    },
+                )
+                if data is None:
+                    st.warning(f"Profil '{selected_v2}' konnte nicht geladen werden.")
+                else:
+                    st.success(f"V2-Einstellungen aus Profil '{selected_v2}' übernommen.")
+
     col1, col2, col3 = st.columns(3)
     with col1:
-        n = st.number_input("Patch-Gitter (n x n)", min_value=1, max_value=32, value=6)
-        patch = st.number_input("Patchgröße", min_value=4, max_value=32, value=8, key="gen_patch")
+        n = st.number_input(
+            "Patch-Gitter (n x n)",
+            min_value=1,
+            max_value=32,
+            value=int(st.session_state["gen_n"]),
+            key="gen_n",
+        )
+        patch = st.number_input(
+            "Patchgröße",
+            min_value=4,
+            max_value=32,
+            value=int(st.session_state["gen_patch"]),
+            key="gen_patch",
+        )
     with col2:
-        v1_k_y = st.number_input("k-WTA V1", min_value=1, max_value=64, value=8, key="gen_v1k")
-        v2_k = st.number_input("k-WTA V2", min_value=1, max_value=64, value=8, key="gen_v2k")
+        v1_k_y = st.number_input(
+            "k-WTA V1",
+            min_value=1,
+            max_value=64,
+            value=int(st.session_state["gen_v1k"]),
+            key="gen_v1k",
+        )
+        v2_k = st.number_input(
+            "k-WTA V2",
+            min_value=1,
+            max_value=64,
+            value=int(st.session_state["gen_v2k"]),
+            key="gen_v2k",
+        )
     with col3:
-        alpha = st.number_input("Aktivierungs-Skala", min_value=0.1, max_value=5.0, value=1.0, step=0.1)
-        seed = st.number_input("Seed", min_value=0, max_value=1_000_000, value=777, key="gen_seed")
+        alpha = st.number_input(
+            "Aktivierungs-Skala",
+            min_value=0.1,
+            max_value=5.0,
+            value=float(st.session_state["gen_alpha"]),
+            step=0.1,
+            key="gen_alpha",
+        )
+        seed = st.number_input(
+            "Seed",
+            min_value=0,
+            max_value=1_000_000,
+            value=int(st.session_state["gen_seed"]),
+            key="gen_seed",
+        )
 
     col4, col5 = st.columns(2)
     with col4:
-        phi = st.number_input("Phi", min_value=0.0, max_value=1.0, value=0.5, step=0.05, key="gen_phi")
-        beta_y = st.number_input("Beta Y", min_value=0.0, max_value=2.0, value=0.5, step=0.05, key="gen_beta_y")
+        phi = st.number_input(
+            "Phi",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(st.session_state["gen_phi"]),
+            step=0.05,
+            key="gen_phi",
+        )
+        beta_y = st.number_input(
+            "Beta Y",
+            min_value=0.0,
+            max_value=2.0,
+            value=float(st.session_state["gen_beta_y"]),
+            step=0.05,
+            key="gen_beta_y",
+        )
     with col5:
-        beta_v2 = st.number_input("Beta V2", min_value=0.0, max_value=2.0, value=0.5, step=0.05, key="gen_beta_v2")
-    anti_grid = st.checkbox("Anti-Grid-Filter aktiv", value=True, key="gen_anti_grid")
+        beta_v2 = st.number_input(
+            "Beta V2",
+            min_value=0.0,
+            max_value=2.0,
+            value=float(st.session_state["gen_beta_v2"]),
+            step=0.05,
+            key="gen_beta_v2",
+        )
+    anti_grid = st.checkbox(
+        "Anti-Grid-Filter aktiv", value=bool(st.session_state["gen_anti_grid"]), key="gen_anti_grid"
+    )
 
     actual_patch = None
     dic_path = Path("v1_y_dictionary.npy")
