@@ -1083,6 +1083,29 @@ def render_generation() -> None:
     st.subheader("Generierung")
     _ensure_defaults("gen", GEN_DEFAULTS)
 
+    meta_path = Path("v2_meta.npz")
+    meta_data: dict[str, np.ndarray] = {}
+    snapshot_dir: Path | None = None
+
+    def _meta_scalar(value: object) -> object:
+        if isinstance(value, np.ndarray):
+            if value.shape == ():
+                return value.item()
+            return value.reshape(-1)[0]
+        return value
+
+    if meta_path.exists():
+        try:
+            with np.load(meta_path, allow_pickle=False) as meta_npz:
+                meta_data = {k: meta_npz[k] for k in meta_npz.files}
+            if "v1_snapshot" in meta_data:
+                raw = _meta_scalar(meta_data["v1_snapshot"])
+                snapshot_dir = Path(str(raw))
+        except Exception as exc:  # noqa: BLE001 - nur UI-Hinweis
+            st.warning(f"V2-Metadaten konnten nicht gelesen werden: {exc}")
+            meta_data = {}
+            snapshot_dir = None
+
     v1_profiles = _load_profiles("v1")
     v2_profiles = _load_profiles("v2")
 
@@ -1223,12 +1246,25 @@ def render_generation() -> None:
         "Anti-Grid-Filter aktiv", value=bool(st.session_state["gen_anti_grid"]), key="gen_anti_grid"
     )
 
+    v1_dict_path = Path("v1_y_dictionary.npy")
+    snapshot_in_use = False
+    if snapshot_dir is not None:
+        candidate = snapshot_dir / "v1_y_dictionary.npy"
+        if candidate.exists():
+            v1_dict_path = candidate
+            snapshot_in_use = True
+        else:
+            st.warning(
+                f"V1-Snapshot für V2 ({candidate}) nicht gefunden. Es wird das aktuelle V1 verwendet."
+            )
+
     actual_patch = None
-    dic_path = Path("v1_y_dictionary.npy")
-    if dic_path.exists():
+    actual_atoms = None
+    if v1_dict_path.exists():
         try:
-            dic = np.load(dic_path, mmap_mode="r")
+            dic = np.load(v1_dict_path, mmap_mode="r")
             feats = int(dic.shape[0])
+            actual_atoms = int(dic.shape[1])
             inferred = int(round(float(np.sqrt(feats))))
             if inferred * inferred == feats:
                 actual_patch = inferred
@@ -1243,6 +1279,39 @@ def render_generation() -> None:
                 del dic  # type: ignore[name-defined]
             except Exception:
                 pass
+    elif snapshot_in_use:
+        st.warning(f"V1-Snapshot {v1_dict_path} konnte nicht geladen werden.")
+
+    if snapshot_in_use:
+        st.info(f"V2 nutzt einen V1-Snapshot aus '{snapshot_dir}'.")
+
+    meta_m1 = None
+    meta_s1_patch = None
+    if meta_data:
+        try:
+            if "m1" in meta_data:
+                meta_m1 = int(_meta_scalar(meta_data["m1"]))
+        except Exception:
+            meta_m1 = None
+        try:
+            if "s1_patch" in meta_data:
+                meta_s1_patch = int(_meta_scalar(meta_data["s1_patch"]))
+        except Exception:
+            meta_s1_patch = None
+
+    if (
+        meta_m1 is not None
+        and actual_atoms is not None
+        and meta_m1 != actual_atoms
+    ):
+        st.warning(
+            f"V2 erwartet ein V1-Wörterbuch mit {meta_m1} Atomen, aktuell geladen sind {actual_atoms}."
+        )
+
+    if meta_s1_patch is not None and actual_patch is not None and meta_s1_patch != actual_patch:
+        st.warning(
+            f"V2 wurde mit Patchgröße {meta_s1_patch} trainiert, aktuell geladen ist {actual_patch}."
+        )
 
     patch_for_size = int(actual_patch or patch)
     size_line = (
@@ -1252,13 +1321,12 @@ def render_generation() -> None:
         size_line += f" (tatsächliche Patchgröße: {actual_patch})"
     size_info = [size_line]
     v2_exists = Path("v2_dictionary.npy").exists()
-    if v2_exists and Path("v2_meta.npz").exists():
+    if v2_exists and meta_data:
         try:
-            meta = np.load("v2_meta.npz")
-            v2_patch = int(meta["v2_patch"])
-            s1_patch = int(meta["s1_patch"])
+            v2_patch_val = int(_meta_scalar(meta_data.get("v2_patch", patch_for_size)))
+            s1_patch_val = int(_meta_scalar(meta_data.get("s1_patch", patch_for_size)))
             size_info.append(
-                f"- Mit V2: {int(n * v2_patch * s1_patch)} × {int(n * v2_patch * s1_patch)} px"
+                f"- Mit V2: {int(n * v2_patch_val * s1_patch_val)} × {int(n * v2_patch_val * s1_patch_val)} px"
             )
         except Exception as exc:  # noqa: BLE001 - nur Hinweis für UI
             st.warning(f"V2-Metadaten konnten nicht gelesen werden: {exc}")

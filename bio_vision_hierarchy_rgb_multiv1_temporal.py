@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple, Iterable
@@ -541,9 +542,24 @@ def train_v1_multi(args: argparse.Namespace) -> None:
 
 # ============================ Laden Multi-V1 ============================
 
-def load_v1_channel(prefix: str, patch: int, k: int, beta_def: float = 0.5) -> V1Channel:
-    D   = np.load(f"{prefix}_dictionary.npy").astype(np.float32)
-    mu  = np.load(f"{prefix}_zca_mu.npy"); W = np.load(f"{prefix}_zca_W.npy"); Winv = np.load(f"{prefix}_zca_Winv.npy")
+def load_v1_channel(
+    prefix: str,
+    patch: int,
+    k: int,
+    beta_def: float = 0.5,
+    *,
+    base_dir: str | Path = ".",
+) -> V1Channel:
+    base = Path(base_dir)
+    D_path = base / f"{prefix}_dictionary.npy"
+    mu_path = base / f"{prefix}_zca_mu.npy"
+    W_path = base / f"{prefix}_zca_W.npy"
+    Winv_path = base / f"{prefix}_zca_Winv.npy"
+
+    D = np.load(D_path).astype(np.float32)
+    mu = np.load(mu_path)
+    W = np.load(W_path)
+    Winv = np.load(Winv_path)
 
     # Patch-Größe aus dem Wörterbuch ableiten (robuster gegen falsche CLI-Parameter).
     n_feats = D.shape[0]
@@ -565,14 +581,17 @@ def load_v1_channel(prefix: str, patch: int, k: int, beta_def: float = 0.5) -> V
 
     zca = ZCA(mu=mu, W=W, W_inv=Winv)
     topo = methyl = phero = None
-    if Path(f"{prefix}_contacts.npy").exists():
-        C = np.load(f"{prefix}_contacts.npy").astype(np.float32)
+    contacts_path = base / f"{prefix}_contacts.npy"
+    if contacts_path.exists():
+        C = np.load(contacts_path).astype(np.float32)
         topo = DNATopology(C=C, eta=0.0, beta=beta_def, gamma=1.2, tad_boost=1.5)
-    if Path(f"{prefix}_methyl.npy").exists():
-        m = np.load(f"{prefix}_methyl.npy").astype(np.float32)
+    methyl_path = base / f"{prefix}_methyl.npy"
+    if methyl_path.exists():
+        m = np.load(methyl_path).astype(np.float32)
         methyl = MethylNet(m=m, methyl_lr=0.0, decay=0.0, tau=0.3)
-    if Path(f"{prefix}_phero.npy").exists():
-        P = np.load(f"{prefix}_phero.npy").astype(np.float32)
+    phero_path = base / f"{prefix}_phero.npy"
+    if phero_path.exists():
+        P = np.load(phero_path).astype(np.float32)
         phero = PheroNet(P=P, evap=0.0, deposit=0.0)
     dic = Dictionary(D=D, lr=0.0, k=k, topo=topo, methyl=methyl, phero=phero, phi=0.5)
     return V1Channel(patch=patch, zca=zca, dic=dic)
@@ -704,14 +723,70 @@ def train_v2(args: argparse.Namespace) -> None:
     if topo  is not None: np.save("v2_contacts.npy", topo.C.astype(np.float32))
     if methyl is not None: np.save("v2_methyl.npy", methyl.m.astype(np.float32))
     if phero  is not None: np.save("v2_phero.npy", phero.P.astype(np.float32))
-    np.savez("v2_meta.npz", v2_patch=args.v2_patch, s1_patch=args.s1_patch, s1_stride=args.s1_stride, m1=m1)
+    snapshot_dir = Path("v2_v1_snapshot")
+    if snapshot_dir.exists():
+        shutil.rmtree(snapshot_dir)
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    for suffix in ["dictionary.npy", "zca_mu.npy", "zca_W.npy", "zca_Winv.npy", "contacts.npy", "methyl.npy", "phero.npy"]:
+        src = Path(f"v1_y_{suffix}")
+        if src.exists():
+            shutil.copy2(src, snapshot_dir / src.name)
+    np.savez(
+        "v2_meta.npz",
+        v2_patch=args.v2_patch,
+        s1_patch=args.s1_patch,
+        s1_stride=args.s1_stride,
+        m1=m1,
+        v1_snapshot=str(snapshot_dir),
+    )
+    print(f"V1(Y)-Snapshot für V2 gespeichert in: {snapshot_dir}")
     print("V2 gespeichert.")
 
 def generate(args: argparse.Namespace) -> None:
     """Synthese-Bilder aus trainierten Hierarchien erzeugen."""
 
     out_path = Path(args.out)
-    v1Y = load_v1_channel("v1_y", args.patch, k=args.v1_k_y, beta_def=args.beta_y)
+    meta_path = Path("v2_meta.npz")
+    meta_data: dict[str, np.ndarray] = {}
+    snapshot_dir: Path | None = None
+    if meta_path.exists():
+        try:
+            with np.load(meta_path, allow_pickle=False) as meta_npz:
+                meta_data = {k: meta_npz[k] for k in meta_npz.files}
+            if "v1_snapshot" in meta_data:
+                raw_snapshot = meta_data["v1_snapshot"]
+                if isinstance(raw_snapshot, np.ndarray):
+                    if raw_snapshot.shape == ():
+                        raw_snapshot = raw_snapshot.item()
+                    else:
+                        raw_snapshot = raw_snapshot.reshape(-1)[0]
+                snapshot_dir = Path(str(raw_snapshot))
+        except Exception as exc:  # noqa: BLE001 - nur für Logging
+            print(f"Warnung: V2-Metadaten konnten nicht gelesen werden: {exc}")
+            meta_data = {}
+            snapshot_dir = None
+
+    base_dir = Path(".")
+    using_snapshot = False
+    if snapshot_dir is not None:
+        candidate = snapshot_dir / "v1_y_dictionary.npy"
+        if candidate.exists():
+            base_dir = snapshot_dir
+            using_snapshot = True
+        else:
+            print(
+                f"Warnung: Erwarteter V1-Snapshot {candidate} fehlt; verwende aktuelle V1-Dateien."
+            )
+
+    v1Y = load_v1_channel(
+        "v1_y",
+        args.patch,
+        k=args.v1_k_y,
+        beta_def=args.beta_y,
+        base_dir=base_dir,
+    )
+    if using_snapshot:
+        print(f"Info: Verwende V1(Y)-Snapshot aus {base_dir} für die Generierung.")
     patch1 = v1Y.patch
     m1_total = v1Y.dic.D.shape[1]
     if m1_total <= 0:
@@ -748,21 +823,75 @@ def generate(args: argparse.Namespace) -> None:
         save_image_rgb(np.asarray(rgb, dtype=np.float32) / 255.0, out_path)
         print(f"Synthese gespeichert: {out_path}")
 
-    if not Path("v2_dictionary.npy").exists():
+    v2_dic_path = Path("v2_dictionary.npy")
+    if not v2_dic_path.exists():
         synthesize_from_v1(int(args.n))
         return
 
-    v2_D = np.load("v2_dictionary.npy").astype(np.float32)
-    meta = np.load("v2_meta.npz")
-    v2_patch = int(meta["v2_patch"])
-    m1_meta = int(meta["m1"])
-    if m1_meta != m1_total:
+    if not meta_data:
+        print("Warnung: V2-Metadaten fehlen – Fallback auf V1-only.")
+        synthesize_from_v1(int(args.n))
+        return
+
+    def _as_int(value: object) -> int:
+        if isinstance(value, np.ndarray):
+            if value.shape == ():
+                return int(value.item())
+            return int(value.reshape(-1)[0])
+        return int(value)
+
+    try:
+        v2_patch = _as_int(meta_data["v2_patch"])
+        m1_meta = _as_int(meta_data["m1"])
+        s1_patch_meta = _as_int(meta_data.get("s1_patch", patch1))
+    except Exception as exc:  # noqa: BLE001 - robuste Fehlerbehandlung
         print(
-            "Warnung: V2 wurde mit einem V1-Wörterbuch der Größe"
-            f" {m1_meta} trainiert, aktuelles V1 hat {m1_total}. Fallback auf V1-only."
+            f"Warnung: V2-Metadaten konnten nicht interpretiert werden ({exc}); Fallback auf V1-only."
         )
         synthesize_from_v1(int(args.n))
         return
+
+    if m1_meta != m1_total:
+        if not using_snapshot and snapshot_dir is not None:
+            candidate = snapshot_dir / "v1_y_dictionary.npy"
+            if candidate.exists():
+                try:
+                    v1Y = load_v1_channel(
+                        "v1_y",
+                        args.patch,
+                        k=args.v1_k_y,
+                        beta_def=args.beta_y,
+                        base_dir=snapshot_dir,
+                    )
+                    patch1 = v1Y.patch
+                    m1_total = v1Y.dic.D.shape[1]
+                    using_snapshot = True
+                    print(
+                        f"Info: Verwende V1(Y)-Snapshot aus {snapshot_dir} für die Generierung."
+                    )
+                except Exception as exc:  # noqa: BLE001 - robust bleiben
+                    print(
+                        f"Warnung: Laden des V1-Snapshots aus {snapshot_dir} scheiterte ({exc}); Fallback auf V1-only."
+                    )
+                    synthesize_from_v1(int(args.n))
+                    return
+        if m1_meta != m1_total:
+            print(
+                "Warnung: V2 wurde mit einem V1-Wörterbuch der Größe"
+                f" {m1_meta} trainiert, aktuelles V1 hat {m1_total}. Fallback auf V1-only."
+            )
+            synthesize_from_v1(int(args.n))
+            return
+
+    if s1_patch_meta != patch1:
+        print(
+            "Warnung: V2 wurde mit einer V1-Patchgröße"
+            f" von {s1_patch_meta} trainiert, aktuelles V1 hat {patch1}. Fallback auf V1-only."
+        )
+        synthesize_from_v1(int(args.n))
+        return
+
+    v2_D = np.load(v2_dic_path).astype(np.float32)
 
     topo = methyl = phero = None
     if Path("v2_contacts.npy").exists():
