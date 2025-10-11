@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple, Iterable
@@ -69,6 +70,38 @@ def load_rgb_images(folder: Path, max_size: int = 640) -> list[Image.Image]:
 def save_image_rgb(arr: np.ndarray, path: Path) -> None:
     arr = np.clip(arr, 0.0, 1.0)
     Image.fromarray((arr * 255).astype(np.uint8), mode="RGB").save(path)
+
+
+def anti_grid_filter(img: np.ndarray, strength: float = 0.5) -> np.ndarray:
+    """Einfache Tiefpass-Glättung zur Reduktion von Patch-Gittern."""
+
+    if strength <= 0.0:
+        return img
+
+    def _smooth2d(channel: np.ndarray) -> np.ndarray:
+        pad = np.pad(channel, 1, mode="edge")
+        smooth = (
+            pad[:-2, :-2]
+            + pad[:-2, 1:-1]
+            + pad[:-2, 2:]
+            + pad[1:-1, :-2]
+            + pad[1:-1, 1:-1]
+            + pad[1:-1, 2:]
+            + pad[2:, :-2]
+            + pad[2:, 1:-1]
+            + pad[2:, 2:]
+        ) / 9.0
+        return smooth.astype(np.float32, copy=False)
+
+    if img.ndim == 2:
+        smooth = _smooth2d(img.astype(np.float32, copy=False))
+        return ((1.0 - strength) * img) + (strength * smooth)
+
+    if img.ndim == 3:
+        channels = [anti_grid_filter(img[..., c], strength) for c in range(img.shape[2])]
+        return np.stack(channels, axis=-1)
+
+    return img
 
 # ============================ Utilities: Patch-IO & Fenster ============================
 
@@ -339,32 +372,30 @@ class V1Channel:
 
     def encode_map(self, plane: np.ndarray, stride: int, tp: TemporalPooler | None = None,
                    jitters: list[tuple[float,int,int]] | None = None) -> tuple[np.ndarray, int, int]:
-        """
-        Encodiert ein 2D-Plane in ein Aktivierungsraster (H*W, m).
-        Optional: über mehrere Jitter/Frames encodieren und temporal poolen.
-        """
+        """Encodiert ein 2D-Plane in ein Aktivierungsraster (H*W, m)."""
         h, w = plane.shape
+        if h < self.patch or w < self.patch:
+            raise ValueError("Plane kleiner als Patch-Größe.")
         H = (h - self.patch) // stride + 1
         W = (w - self.patch) // stride + 1
-        m = self.dic.D.shape[1]
-        A = np.zeros((H*W, m), dtype=np.float32)
+        if H <= 0 or W <= 0:
+            raise ValueError("Ungültige Kombination aus Patch-Größe und Stride für das gegebene Bild.")
 
-        def encode_once(arr2d: np.ndarray) -> np.ndarray:
-            idx = 0
-            A1 = np.zeros_like(A)
-            for gy in range(H):
-                for gx in range(W):
-                    y = gy*stride; x = gx*stride
-                    crop = arr2d[y:y+self.patch, x:x+self.patch].reshape(1, -1)
-                    Xw = self.zca.transform(crop)
-                    a = self.dic.encode(Xw)
-                    A1[idx] = a.squeeze(0); idx += 1
-            return A1
+        def windows_to_codes(windows: np.ndarray) -> np.ndarray:
+            patches = windows.reshape(-1, self.patch * self.patch).astype(np.float32, copy=False)
+            Xw = self.zca.transform(patches)
+            return self.dic.encode(Xw)
 
+        base_windows = np.lib.stride_tricks.sliding_window_view(plane, (self.patch, self.patch))
+        base_windows = base_windows[::stride, ::stride]
+        if base_windows.shape[0] < H or base_windows.shape[1] < W:
+            raise ValueError("Bild liefert zu wenige Fenster für die berechnete Karte.")
+        base_windows = base_windows[:H, :W]
+        base_encode = windows_to_codes(base_windows)
         if tp is None or (jitters is None or len(jitters) == 0):
-            return encode_once(plane), H, W
+            return base_encode, H, W
 
-        encs = []
+        encs = [base_encode]
         for deg, dx, dy in jitters:
             im = Image.fromarray((np.clip(plane, 0, 1)*255).astype(np.uint8), mode="L")
             if abs(deg) > 0.1:
@@ -373,7 +404,11 @@ class V1Channel:
                 im = ImageOps.expand(im, border=(max(0,dx), max(0,dy), max(0,-dx), max(0,-dy)), fill=0)
                 im = im.crop((max(0,dx), max(0,dy), max(0,dx)+plane.shape[1], max(0,dy)+plane.shape[0]))
             arr = np.asarray(im, dtype=np.float32) / 255.0
-            encs.append(encode_once(arr))
+            windows = np.lib.stride_tricks.sliding_window_view(arr, (self.patch, self.patch))
+            windows = windows[::stride, ::stride]
+            if windows.shape[0] < H or windows.shape[1] < W:
+                raise ValueError("Jitter erzeugt kleinere Karte als erwartet.")
+            encs.append(windows_to_codes(windows[:H, :W]))
         A_pool = tp.pool(encs)
         return A_pool, H, W
 
@@ -384,17 +419,30 @@ class V1Channel:
         out = np.zeros((h, w), dtype=np.float32)
         wsum = np.zeros_like(out)
         win = hann2d(self.patch) if window == "hann" else np.ones((self.patch, self.patch), dtype=np.float32)
-        idx = 0
-        for gy in range(H):
-            for gx in range(W):
-                y = gy*stride; x = gx*stride
-                a = A[idx:idx+1, :]
-                Xw = self.dic.decode(a)
-                rec = self.zca.inverse(Xw).reshape(self.patch, self.patch)
-                rec = np.clip(rec, 0.0, 1.0)
-                out[y:y+self.patch, x:x+self.patch] += rec * win
-                wsum[y:y+self.patch, x:x+self.patch] += win
-                idx += 1
+
+        decoded = self.dic.decode(A.astype(np.float32, copy=False))
+        patches = self.zca.inverse(decoded).reshape(H, W, self.patch, self.patch)
+        patches = np.clip(patches, 0.0, 1.0)
+        weighted = patches * win[None, None, :, :]
+
+        stride_y, stride_x = out.strides
+        view_shape = (H, W, self.patch, self.patch)
+        out_view = np.lib.stride_tricks.as_strided(
+            out,
+            shape=view_shape,
+            strides=(stride * stride_y, stride * stride_x, stride_y, stride_x),
+            writeable=True,
+        )
+        wsum_view = np.lib.stride_tricks.as_strided(
+            wsum,
+            shape=view_shape,
+            strides=(stride * stride_y, stride * stride_x, stride_y, stride_x),
+            writeable=True,
+        )
+
+        out_view[...] += weighted
+        wsum_view[...] += win[None, None, :, :]
+
         out /= (wsum + 1e-8)
         return np.clip(out, 0.0, 1.0)
 
@@ -422,7 +470,7 @@ def fit_zca_plane(planes: list[np.ndarray], patch: int, n_patches: int, eps: flo
 
 def train_v1_multi(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(args.seed)
-    ims = load_rgb_images(Path("data"), max_size=args.max_size)
+    ims = load_rgb_images(Path(args.data_dir), max_size=args.max_size)
     Y_list, Cb_list, Cr_list = [], [], []
     for im in ims:
         Y, Cb, Cr = rgb_to_ycbcr(im)
@@ -509,19 +557,56 @@ def train_v1_multi(args: argparse.Namespace) -> None:
 
 # ============================ Laden Multi-V1 ============================
 
-def load_v1_channel(prefix: str, patch: int, k: int, beta_def: float = 0.5) -> V1Channel:
-    D   = np.load(f"{prefix}_dictionary.npy").astype(np.float32)
-    mu  = np.load(f"{prefix}_zca_mu.npy"); W = np.load(f"{prefix}_zca_W.npy"); Winv = np.load(f"{prefix}_zca_Winv.npy")
+def load_v1_channel(
+    prefix: str,
+    patch: int,
+    k: int,
+    beta_def: float = 0.5,
+    *,
+    base_dir: str | Path = ".",
+) -> V1Channel:
+    base = Path(base_dir)
+    D_path = base / f"{prefix}_dictionary.npy"
+    mu_path = base / f"{prefix}_zca_mu.npy"
+    W_path = base / f"{prefix}_zca_W.npy"
+    Winv_path = base / f"{prefix}_zca_Winv.npy"
+
+    D = np.load(D_path).astype(np.float32)
+    mu = np.load(mu_path)
+    W = np.load(W_path)
+    Winv = np.load(Winv_path)
+
+    # Patch-Größe aus dem Wörterbuch ableiten (robuster gegen falsche CLI-Parameter).
+    n_feats = D.shape[0]
+    patch_inferred = int(round(math.sqrt(n_feats)))
+    if patch_inferred * patch_inferred != n_feats:
+        raise ValueError(
+            f"{prefix}: Wörterbuch mit {n_feats} Features kann keiner quadratischen Patch-Größe zugeordnet werden."
+        )
+    if patch != patch_inferred:
+        print(
+            f"Warnung: {prefix} wurde mit Patch {patch_inferred} trainiert, Argument {patch} wird ignoriert."
+        )
+    patch = patch_inferred
+
+    if mu.shape[0] != n_feats or W.shape[0] != n_feats or W.shape[1] != n_feats:
+        raise ValueError(
+            f"{prefix}: ZCA-Parameter passen nicht zur Patch-Größe ({mu.shape[0]} ≠ {n_feats})."
+        )
+
     zca = ZCA(mu=mu, W=W, W_inv=Winv)
     topo = methyl = phero = None
-    if Path(f"{prefix}_contacts.npy").exists():
-        C = np.load(f"{prefix}_contacts.npy").astype(np.float32)
+    contacts_path = base / f"{prefix}_contacts.npy"
+    if contacts_path.exists():
+        C = np.load(contacts_path).astype(np.float32)
         topo = DNATopology(C=C, eta=0.0, beta=beta_def, gamma=1.2, tad_boost=1.5)
-    if Path(f"{prefix}_methyl.npy").exists():
-        m = np.load(f"{prefix}_methyl.npy").astype(np.float32)
+    methyl_path = base / f"{prefix}_methyl.npy"
+    if methyl_path.exists():
+        m = np.load(methyl_path).astype(np.float32)
         methyl = MethylNet(m=m, methyl_lr=0.0, decay=0.0, tau=0.3)
-    if Path(f"{prefix}_phero.npy").exists():
-        P = np.load(f"{prefix}_phero.npy").astype(np.float32)
+    phero_path = base / f"{prefix}_phero.npy"
+    if phero_path.exists():
+        P = np.load(phero_path).astype(np.float32)
         phero = PheroNet(P=P, evap=0.0, deposit=0.0)
     dic = Dictionary(D=D, lr=0.0, k=k, topo=topo, methyl=methyl, phero=phero, phi=0.5)
     return V1Channel(patch=patch, zca=zca, dic=dic)
@@ -564,6 +649,8 @@ def reconstruct_image(args: argparse.Namespace) -> None:
     Cr_rec = v1Cr.decode_map(A_cr, Hcr, Wcr, stride=args.stride_chroma, window=args.window)
 
     out = np.asarray(merge_ycbcr_to_rgb(Y_rec, Cb_rec, Cr_rec), dtype=np.float32) / 255.0
+    if getattr(args, "anti_grid", False):
+        out = anti_grid_filter(out)
     save_image_rgb(out, Path(args.out))
     print(f"Rekonstruktion gespeichert: {args.out}")
 
@@ -607,6 +694,8 @@ def reconstruct_sequence(args: argparse.Namespace) -> None:
         Cr_rec = v1Cr.decode_map(A_cr, Hcr, Wcr, stride=args.stride_chroma, window=args.window)
 
         out = np.asarray(merge_ycbcr_to_rgb(Y_rec, Cb_rec, Cr_rec), dtype=np.float32) / 255.0
+        if getattr(args, "anti_grid", False):
+            out = anti_grid_filter(out)
         save_image_rgb(out, Path(args.out_dir) / f"reco_{idx:04d}.png")
     print(f"Sequenz-Rekos gespeichert in: {args.out_dir}")
 
@@ -614,7 +703,7 @@ def reconstruct_sequence(args: argparse.Namespace) -> None:
 
 def train_v2(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(args.seed)
-    ims = load_rgb_images(Path("data"), max_size=args.max_size)
+    ims = load_rgb_images(Path(args.data_dir), max_size=args.max_size)
     Y_imgs = [rgb_to_ycbcr(im)[0] for im in ims]
 
     # V1(Y) laden (ohne beta_y-Flag hier – nutzen Default im Loader)
@@ -649,72 +738,242 @@ def train_v2(args: argparse.Namespace) -> None:
     if topo  is not None: np.save("v2_contacts.npy", topo.C.astype(np.float32))
     if methyl is not None: np.save("v2_methyl.npy", methyl.m.astype(np.float32))
     if phero  is not None: np.save("v2_phero.npy", phero.P.astype(np.float32))
-    np.savez("v2_meta.npz", v2_patch=args.v2_patch, s1_patch=args.s1_patch, s1_stride=args.s1_stride, m1=m1)
+    snapshot_dir = Path("v2_v1_snapshot")
+    if snapshot_dir.exists():
+        shutil.rmtree(snapshot_dir)
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    for suffix in ["dictionary.npy", "zca_mu.npy", "zca_W.npy", "zca_Winv.npy", "contacts.npy", "methyl.npy", "phero.npy"]:
+        src = Path(f"v1_y_{suffix}")
+        if src.exists():
+            shutil.copy2(src, snapshot_dir / src.name)
+    np.savez(
+        "v2_meta.npz",
+        v2_patch=args.v2_patch,
+        s1_patch=args.s1_patch,
+        s1_stride=args.s1_stride,
+        m1=m1,
+        v1_snapshot=str(snapshot_dir),
+    )
+    print(f"V1(Y)-Snapshot für V2 gespeichert in: {snapshot_dir}")
     print("V2 gespeichert.")
 
 def generate(args: argparse.Namespace) -> None:
-    # Für Einfachheit: V1(Y) (und optional V2) wie in vorheriger Version; Chrominanz neutral (0.5)
-    v1Y = load_v1_channel("v1_y", args.patch, k=args.v1_k_y, beta_def=args.beta_y)
+    """Synthese-Bilder aus trainierten Hierarchien erzeugen."""
+
+    out_path = Path(args.out)
+    meta_path = Path("v2_meta.npz")
+    meta_data: dict[str, np.ndarray] = {}
+    snapshot_dir: Path | None = None
+    if meta_path.exists():
+        try:
+            with np.load(meta_path, allow_pickle=False) as meta_npz:
+                meta_data = {k: meta_npz[k] for k in meta_npz.files}
+            if "v1_snapshot" in meta_data:
+                raw_snapshot = meta_data["v1_snapshot"]
+                if isinstance(raw_snapshot, np.ndarray):
+                    if raw_snapshot.shape == ():
+                        raw_snapshot = raw_snapshot.item()
+                    else:
+                        raw_snapshot = raw_snapshot.reshape(-1)[0]
+                snapshot_dir = Path(str(raw_snapshot))
+        except Exception as exc:  # noqa: BLE001 - nur für Logging
+            print(f"Warnung: V2-Metadaten konnten nicht gelesen werden: {exc}")
+            meta_data = {}
+            snapshot_dir = None
+
+    base_dir = Path(".")
+    using_snapshot = False
+    if snapshot_dir is not None:
+        candidate = snapshot_dir / "v1_y_dictionary.npy"
+        if candidate.exists():
+            base_dir = snapshot_dir
+            using_snapshot = True
+        else:
+            print(
+                f"Warnung: Erwarteter V1-Snapshot {candidate} fehlt; verwende aktuelle V1-Dateien."
+            )
+
+    v1Y = load_v1_channel(
+        "v1_y",
+        args.patch,
+        k=args.v1_k_y,
+        beta_def=args.beta_y,
+        base_dir=base_dir,
+    )
+    if using_snapshot:
+        print(f"Info: Verwende V1(Y)-Snapshot aus {base_dir} für die Generierung.")
     patch1 = v1Y.patch
-    # V2 vorhanden?
-    if not Path("v2_dictionary.npy").exists():
-        n = args.n
-        canvas = np.zeros((n*patch1, n*patch1), dtype=np.float32)
-        rng = np.random.default_rng(args.seed)
-        m1 = v1Y.dic.D.shape[1]
+    m1_total = v1Y.dic.D.shape[1]
+    if m1_total <= 0:
+        raise ValueError("V1-Wörterbuch besitzt keine Atome.")
+
+    k1_req = int(args.v1_k_y)
+    if k1_req > m1_total:
+        print(
+            f"Warnung: v1_k_y {k1_req} übersteigt die Wörterbuchgröße {m1_total}; verwende {m1_total}."
+        )
+    k1 = max(1, min(k1_req, m1_total))
+
+    def synthesize_from_v1(n: int) -> None:
+        canvas = np.zeros((n * patch1, n * patch1), dtype=np.float32)
+        rng_local = np.random.default_rng(args.seed)
         for gy in range(n):
             for gx in range(n):
-                A = np.zeros((1, m1), dtype=np.float32)
-                idx = rng.choice(m1, size=args.v1_k_y, replace=False)
-                A[0, idx] = rng.normal(0.0, args.alpha, size=len(idx)).astype(np.float32)
+                A = np.zeros((1, m1_total), dtype=np.float32)
+                idx = rng_local.choice(m1_total, size=k1, replace=False)
+                A[0, idx] = rng_local.normal(0.0, args.alpha, size=k1).astype(np.float32)
                 Xw = v1Y.dic.decode(A)
                 patch_img = v1Y.zca.inverse(Xw).reshape(patch1, patch1)
                 patch_img = np.clip(patch_img, 0.0, 1.0)
-                canvas[gy*patch1:(gy+1)*patch1, gx*patch1:(gx+1)*patch1] = patch_img
-        rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
-        save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
-        print(f"Synthese gespeichert: {args.out}")
+                canvas[
+                    gy * patch1 : (gy + 1) * patch1,
+                    gx * patch1 : (gx + 1) * patch1,
+                ] = patch_img
+
+        if getattr(args, "anti_grid", False):
+            canvas[:] = anti_grid_filter(canvas)
+        rgb = merge_ycbcr_to_rgb(
+            canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5)
+        )
+        save_image_rgb(np.asarray(rgb, dtype=np.float32) / 255.0, out_path)
+        print(f"Synthese gespeichert: {out_path}")
+
+    v2_dic_path = Path("v2_dictionary.npy")
+    if not v2_dic_path.exists():
+        synthesize_from_v1(int(args.n))
         return
 
-    # Mit V2
-    v2_D = np.load("v2_dictionary.npy").astype(np.float32)
-    meta = np.load("v2_meta.npz")
-    v2_patch = int(meta["v2_patch"]); m1 = int(meta["m1"])
+    if not meta_data:
+        print("Warnung: V2-Metadaten fehlen – Fallback auf V1-only.")
+        synthesize_from_v1(int(args.n))
+        return
+
+    def _as_int(value: object) -> int:
+        if isinstance(value, np.ndarray):
+            if value.shape == ():
+                return int(value.item())
+            return int(value.reshape(-1)[0])
+        return int(value)
+
+    try:
+        v2_patch = _as_int(meta_data["v2_patch"])
+        m1_meta = _as_int(meta_data["m1"])
+        s1_patch_meta = _as_int(meta_data.get("s1_patch", patch1))
+    except Exception as exc:  # noqa: BLE001 - robuste Fehlerbehandlung
+        print(
+            f"Warnung: V2-Metadaten konnten nicht interpretiert werden ({exc}); Fallback auf V1-only."
+        )
+        synthesize_from_v1(int(args.n))
+        return
+
+    if m1_meta != m1_total:
+        if not using_snapshot and snapshot_dir is not None:
+            candidate = snapshot_dir / "v1_y_dictionary.npy"
+            if candidate.exists():
+                try:
+                    v1Y = load_v1_channel(
+                        "v1_y",
+                        args.patch,
+                        k=args.v1_k_y,
+                        beta_def=args.beta_y,
+                        base_dir=snapshot_dir,
+                    )
+                    patch1 = v1Y.patch
+                    m1_total = v1Y.dic.D.shape[1]
+                    using_snapshot = True
+                    print(
+                        f"Info: Verwende V1(Y)-Snapshot aus {snapshot_dir} für die Generierung."
+                    )
+                except Exception as exc:  # noqa: BLE001 - robust bleiben
+                    print(
+                        f"Warnung: Laden des V1-Snapshots aus {snapshot_dir} scheiterte ({exc}); Fallback auf V1-only."
+                    )
+                    synthesize_from_v1(int(args.n))
+                    return
+        if m1_meta != m1_total:
+            print(
+                "Warnung: V2 wurde mit einem V1-Wörterbuch der Größe"
+                f" {m1_meta} trainiert, aktuelles V1 hat {m1_total}. Fallback auf V1-only."
+            )
+            synthesize_from_v1(int(args.n))
+            return
+
+    if s1_patch_meta != patch1:
+        print(
+            "Warnung: V2 wurde mit einer V1-Patchgröße"
+            f" von {s1_patch_meta} trainiert, aktuelles V1 hat {patch1}. Fallback auf V1-only."
+        )
+        synthesize_from_v1(int(args.n))
+        return
+
+    v2_D = np.load(v2_dic_path).astype(np.float32)
+
     topo = methyl = phero = None
     if Path("v2_contacts.npy").exists():
-        topo = DNATopology(C=np.load("v2_contacts.npy").astype(np.float32), eta=0.0, beta=args.beta_v2, gamma=1.2, tad_boost=1.5)
+        topo = DNATopology(
+            C=np.load("v2_contacts.npy").astype(np.float32),
+            eta=0.0,
+            beta=args.beta_v2,
+            gamma=1.2,
+            tad_boost=1.5,
+        )
     if Path("v2_methyl.npy").exists():
-        methyl = MethylNet(m=np.load("v2_methyl.npy").astype(np.float32), methyl_lr=0.0, decay=0.0, tau=0.3)
+        methyl = MethylNet(
+            m=np.load("v2_methyl.npy").astype(np.float32),
+            methyl_lr=0.0,
+            decay=0.0,
+            tau=0.3,
+        )
     if Path("v2_phero.npy").exists():
-        phero = PheroNet(P=np.load("v2_phero.npy").astype(np.float32), evap=0.0, deposit=0.0)
+        phero = PheroNet(
+            P=np.load("v2_phero.npy").astype(np.float32),
+            evap=0.0,
+            deposit=0.0,
+        )
 
-    dic2 = Dictionary(D=v2_D, lr=0.0, k=args.v2_k, topo=topo, methyl=methyl, phero=phero, phi=args.phi)
+    v2_atoms = v2_D.shape[1]
+    if v2_atoms <= 0:
+        raise ValueError("V2-Wörterbuch besitzt keine Atome.")
+    k2_req = int(args.v2_k)
+    if k2_req > v2_atoms:
+        print(
+            f"Warnung: v2_k {k2_req} übersteigt die Wörterbuchgröße {v2_atoms}; verwende {v2_atoms}."
+        )
+    k2 = max(1, min(k2_req, v2_atoms))
+
+    dic2 = Dictionary(D=v2_D, lr=0.0, k=k2, topo=topo, methyl=methyl, phero=phero, phi=args.phi)
     rng = np.random.default_rng(args.seed)
-    H = W = args.n
-    gridA = np.zeros((H*v2_patch, W*v2_patch, m1), dtype=np.float32)
+    H = W = int(args.n)
+    gridA = np.zeros((H * v2_patch, W * v2_patch, m1_total), dtype=np.float32)
     for y in range(H):
         for x in range(W):
-            A2 = np.zeros((1, v2_D.shape[1]), dtype=np.float32)
-            idx = rng.choice(v2_D.shape[1], size=args.v2_k, replace=False)
-            A2[0, idx] = rng.normal(0.0, args.alpha, size=len(idx)).astype(np.float32)
-            recA = dic2.decode(A2).reshape(v2_patch, v2_patch, m1)
+            A2 = np.zeros((1, v2_atoms), dtype=np.float32)
+            idx = rng.choice(v2_atoms, size=k2, replace=False)
+            A2[0, idx] = rng.normal(0.0, args.alpha, size=k2).astype(np.float32)
+            recA = dic2.decode(A2).reshape(v2_patch, v2_patch, m1_total)
             recA = np.clip(recA, 0.0, None)
-            gridA[y*v2_patch:(y+1)*v2_patch, x*v2_patch:(x+1)*v2_patch, :] = recA
+            gridA[
+                y * v2_patch : (y + 1) * v2_patch,
+                x * v2_patch : (x + 1) * v2_patch,
+                :,
+            ] = recA
 
-    # V1-Decoder pro Aktivierungszelle
-    canvas = np.zeros((H*v2_patch*patch1, W*v2_patch*patch1), dtype=np.float32)
-    for gy in range(H*v2_patch):
-        for gx in range(W*v2_patch):
+    canvas = np.zeros((H * v2_patch * patch1, W * v2_patch * patch1), dtype=np.float32)
+    for gy in range(H * v2_patch):
+        for gx in range(W * v2_patch):
             A1 = gridA[gy, gx, :][None, :]
             Xw = v1Y.dic.decode(A1)
             patch_img = v1Y.zca.inverse(Xw).reshape(patch1, patch1)
             patch_img = np.clip(patch_img, 0.0, 1.0)
-            y0 = gy*patch1; x0 = gx*patch1
-            canvas[y0:y0+patch1, x0:x0+patch1] = patch_img
+            y0 = gy * patch1
+            x0 = gx * patch1
+            canvas[y0 : y0 + patch1, x0 : x0 + patch1] = patch_img
 
+    if getattr(args, "anti_grid", False):
+        canvas = anti_grid_filter(canvas)
     rgb = merge_ycbcr_to_rgb(canvas, np.full_like(canvas, 0.5), np.full_like(canvas, 0.5))
-    save_image_rgb(np.asarray(rgb, dtype=np.float32)/255.0, Path(args.out))
-    print(f"Synthese gespeichert: {args.out}")
+    save_image_rgb(np.asarray(rgb, dtype=np.float32) / 255.0, out_path)
+    print(f"Synthese gespeichert: {out_path}")
 
 # ============================ CLI ============================
 
@@ -740,6 +999,7 @@ def main(argv: list[str] | None = None) -> int:
     p1.add_argument("--patches", type=int, default=2000)
     p1.add_argument("--seed", type=int, default=42)
     p1.add_argument("--max_size", type=int, default=640)
+    p1.add_argument("--data_dir", type=str, default="data/v1")
     # ZCA
     p1.add_argument("--zca_eps", type=float, default=1e-3)
     p1.add_argument("--zca_eps_chroma", type=float, default=2e-3)
@@ -775,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--patches", type=int, default=4000)
     p2.add_argument("--seed", type=int, default=123)
     p2.add_argument("--max_size", type=int, default=640)
+    p2.add_argument("--data_dir", type=str, default="data/v2")
     p2.add_argument("--no_dna", action="store_true")
     p2.add_argument("--no_methyl", action="store_true")
     p2.add_argument("--no_phero", action="store_true")
@@ -797,7 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("image", type=Path)
     r.add_argument("--patch", type=int, default=8)
     r.add_argument("--stride", type=int, default=4)
-    r.add_argument("--stride_chroma", type=int, default=8)
+    r.add_argument("--stride_chroma", type=int, default=4)
     r.add_argument("--v1_k_y", type=int, default=8)
     r.add_argument("--v1_k_cb", type=int, default=4)
     r.add_argument("--v1_k_cr", type=int, default=4)
@@ -811,6 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--jitter_px", type=int, default=2)
     r.add_argument("--seed", type=int, default=7)
     r.add_argument("--out", type=str, default="reconstruct.png")
+    r.add_argument("--anti_grid", action="store_true")
 
     # ---- reconstruct sequence ----
     rs = sub.add_parser("reconstruct_seq", help="Sequenz-Rekonstruktion mit TemporalPooling über Frames")
@@ -819,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--max_size", type=int, default=640)
     rs.add_argument("--patch", type=int, default=8)
     rs.add_argument("--stride", type=int, default=4)
-    rs.add_argument("--stride_chroma", type=int, default=8)
+    rs.add_argument("--stride_chroma", type=int, default=4)
     rs.add_argument("--v1_k_y", type=int, default=8)
     rs.add_argument("--v1_k_cb", type=int, default=4)
     rs.add_argument("--v1_k_cr", type=int, default=4)
@@ -830,6 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--tp_len", type=int, default=3)
     rs.add_argument("--tp_mode", type=str, default="avg", choices=["max","avg"])
     rs.add_argument("--max_frames", type=int, default=9999)
+    rs.add_argument("--anti_grid", action="store_true")
 
     # ---- generate ----
     g = sub.add_parser("generate", help="Bild generieren (V1(Y) oder V2→V1(Y)); Chrominanz neutral 0.5")
@@ -843,6 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--beta_y", type=float, default=0.5)
     g.add_argument("--beta_v2", type=float, default=0.5)
     g.add_argument("--out", type=str, default="synth.png")
+    g.add_argument("--anti_grid", action="store_true")
 
     args = parser.parse_args(argv)
 
